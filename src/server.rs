@@ -110,15 +110,10 @@ fn router(config: V, stats: Arc<Stats>, base: String) -> Result<Router, reqwest:
         base,
     })))
 }
-fn route(path: &str, method: &Method) -> Option<(&'static str, String)> {
+fn route(path: &str, method: &Method) -> Option<(bool, String)> {
     let p = path.strip_prefix('/')?;
-    let (mode, p) = if let Some(p) = p.strip_prefix("direct/") {
-        ("direct", p)
-    } else if let Some(p) = p.strip_prefix("convert/") {
-        ("convert", p)
-    } else {
-        ("auto", p)
-    };
+    let direct = p.strip_prefix("direct/");
+    let p = direct.unwrap_or(p);
     let p = p.strip_prefix("v1/").unwrap_or(p);
     let p = p.strip_suffix('/').unwrap_or(p);
     let model = p == "models"
@@ -129,7 +124,7 @@ fn route(path: &str, method: &Method) -> Option<(&'static str, String)> {
                     .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
         });
     ((method == Method::GET && model) || (method == Method::POST && POST.contains(&p)))
-        .then(|| (mode, p.to_owned()))
+        .then(|| (direct.is_none() && p == "chat/completions", p.to_owned()))
 }
 fn error(status: u16, message: &str, param: Option<&str>) -> Response {
     (StatusCode::from_u16(status).unwrap(),Json(json!({"error":{"message":message,"type":if status>=500{"api_error"}else{"invalid_request_error"},"param":param}}))).into_response()
@@ -227,7 +222,7 @@ async fn proxy(
     trace: &Arc<crate::journal::Trace>,
 ) -> Result<Response, Response> {
     let (parts, body) = req.into_parts();
-    let (mode, mut path) = route(parts.uri.path(), &parts.method)
+    let (convert, mut path) = route(parts.uri.path(), &parts.method)
         .ok_or_else(|| error(404, "Unsupported endpoint", None))?;
     let h = &parts.headers;
     let auth = header(h, "authorization");
@@ -254,7 +249,7 @@ async fn proxy(
         headers
             .entry("content-type")
             .or_insert("application/json".parse().unwrap());
-        if path == "chat/completions" && mode != "direct" {
+        if convert {
             let b: V =
                 serde_json::from_slice(&bytes).map_err(|_| error(400, "Invalid JSON", None))?;
             let model = b["model"]
@@ -262,58 +257,47 @@ async fn proxy(
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| error(400, "Missing model", Some("model")))?;
             trace.model(model);
-            let matched = g.config["convertModels"]
+            trace.mode(if b["stream"] == true {
+                "流式转换"
+            } else {
+                "协议转换"
+            });
+            let scope = Sha256::digest(
+                serde_json::to_vec(&(
+                    auth,
+                    header(h, "openai-project"),
+                    header(h, "openai-organization"),
+                    model,
+                ))
+                .unwrap(),
+            )
+            .into();
+            let converted = protocol::convert(&b, scope, &mut stats.cache.lock().unwrap())
+                .map_err(|k| {
+                    error(
+                        400,
+                        &format!("Unsupported or invalid conversion parameter: {k}"),
+                        Some(k),
+                    )
+                })?;
+            bytes = serde_json::to_vec(&converted).unwrap().into();
+            path = "responses".into();
+            headers.insert("content-type", "application/json".parse().unwrap());
+            stats.converted.fetch_add(1, Relaxed);
+            if b["messages"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter_map(V::as_str)
-                .any(|m| {
-                    m.strip_suffix('*')
-                        .map_or(m == model, |s| model.starts_with(s))
-                });
-            if mode == "convert" || matched {
-                trace.mode(if b["stream"] == true {
-                    "流式转换"
-                } else {
-                    "协议转换"
-                });
-                let scope = Sha256::digest(
-                    serde_json::to_vec(&(
-                        auth,
-                        header(h, "openai-project"),
-                        header(h, "openai-organization"),
-                        model,
-                    ))
-                    .unwrap(),
-                )
-                .into();
-                let converted = protocol::convert(&b, scope, &mut stats.cache.lock().unwrap())
-                    .map_err(|k| {
-                        error(
-                            400,
-                            &format!("Unsupported or invalid conversion parameter: {k}"),
-                            Some(k),
-                        )
-                    })?;
-                bytes = serde_json::to_vec(&converted).unwrap().into();
-                path = "responses".into();
-                headers.insert("content-type", "application/json".parse().unwrap());
-                stats.converted.fetch_add(1, Relaxed);
-                if b["messages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|m| m["role"] == "tool")
-                {
-                    stats.results.fetch_add(1, Relaxed);
-                }
-                chat = Some((
-                    model.to_owned(),
-                    b["stream"] == true,
-                    b["stream_options"]["include_usage"] == true,
-                    scope,
-                ));
+                .any(|m| m["role"] == "tool")
+            {
+                stats.results.fetch_add(1, Relaxed);
             }
+            chat = Some((
+                model.to_owned(),
+                b["stream"] == true,
+                b["stream_options"]["include_usage"] == true,
+                scope,
+            ));
         } else if bytes.len() <= 1024 * 1024 && bytes.first() == Some(&b'{') {
             if let Ok(v) = serde_json::from_slice::<V>(&bytes) {
                 if let Some(m) = v["model"].as_str() {

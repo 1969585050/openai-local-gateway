@@ -105,7 +105,7 @@ fn standalone() {
         assert_ne!(GetWindowRect(w, &mut bounds), 0);
         assert!(bounds.right - bounds.left <= 600 && bounds.bottom - bounds.top <= 300);
         click(4);
-        click(5);
+        assert!(GetDlgItem(w, 5).is_null());
         click(3);
         click(20);
         assert_ne!(IsWindowVisible(GetDlgItem(w, 22)), 0);
@@ -121,6 +121,7 @@ fn standalone() {
             SendMessageW(slider, WM_KEYUP, key as usize, 0);
         };
         click(2);
+        assert!(GetDlgItem(w, 9).is_null());
         assert_ne!(IsWindowVisible(slider), 0);
         adjust(VK_END);
         assert_eq!(alpha(w), 76);

@@ -1,6 +1,10 @@
 use super::*;
 
 pub(super) const SLIDER: i32 = 27;
+pub(super) const TOP: i32 = 107;
+pub(super) fn readout() -> RECT {
+    rect(365, TOP, 54, 24)
+}
 // CommCtrl.h 定义为 WM_USER，windows-sys 0.59 未导出该别名。
 const TBM_GETPOS: u32 = WM_USER;
 
@@ -15,7 +19,7 @@ pub(super) unsafe fn create(w: HWND) {
         wide("窗口透明度").as_ptr(),
         WS_CHILD | WS_TABSTOP | TBS_NOTICKS,
         scale(88),
-        scale(119),
+        scale(TOP),
         scale(274),
         scale(24),
         w,
@@ -44,7 +48,12 @@ pub(super) unsafe fn set(w: HWND, percent: u8) {
 pub(super) unsafe fn preview(w: HWND) {
     let alpha = (255 * (100 - u16::from(position(w))) / 100) as u8;
     SetLayeredWindowAttributes(w, 0, alpha, LWA_ALPHA);
-    InvalidateRect(w, &rect(365, 119, 54, 24), 0);
+    // 原生控件只刷新滑块附近，自绘的填充色需要重绘整条轨道。
+    let slider = GetDlgItem(w, SLIDER);
+    if !slider.is_null() {
+        InvalidateRect(slider, nil(), 0);
+    }
+    InvalidateRect(w, &readout(), 0);
 }
 
 // 由系统滑块处理命中、拖动和键盘操作，绘制时跟随实际滑块位置。

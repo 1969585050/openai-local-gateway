@@ -104,7 +104,7 @@ async fn http_contract() {
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let conf = json!({"port":addr.port(),"convertModels":["test-*"],"allowedOrigins":["http://localhost:8080"]});
+    let conf = json!({"port":addr.port(),"allowedOrigins":["http://localhost:8080"]});
     let app = router(conf, Arc::default(), base).unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let c = Client::builder().no_proxy().build().unwrap();
@@ -150,7 +150,7 @@ async fn http_contract() {
     for path in [
         "/v1/models",
         "/direct/v1/models",
-        "/convert/v1/models/m",
+        "/v1/models/m",
         "/models/",
     ] {
         assert_eq!(
@@ -189,24 +189,29 @@ async fn http_contract() {
         "P:50"
     );
     assert_eq!(d.unwrap().json::<V>().await.unwrap(), b);
-    b["model"] = json!("other");
+    b["model"] = json!("unlisted-model");
+    let response = post("/v1/chat/completions", &b)
+        .await
+        .unwrap()
+        .json::<V>()
+        .await
+        .unwrap();
+    assert_eq!(response["choices"][0]["message"]["content"], "P:50");
+    assert_eq!(response["model"], b["model"]);
+    assert_eq!(response["usage"]["total_tokens"], 7);
     assert_eq!(
-        post("/chat/completions", &b)
+        post("/convert/v1/chat/completions", &b)
             .await
             .unwrap()
-            .json::<V>()
-            .await
-            .unwrap(),
-        b
+            .status(),
+        404
     );
     assert_eq!(
-        post("/convert/chat/completions", &b)
+        post("/v1/chat/completions", &json!({"messages":[]}))
             .await
             .unwrap()
-            .json::<V>()
-            .await
-            .unwrap()["usage"]["total_tokens"],
-        7
+            .status(),
+        400
     );
     b["model"] = json!("test-error");
     let err = post("/v1/chat/completions", &b).await.unwrap();

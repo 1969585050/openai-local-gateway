@@ -34,7 +34,7 @@ const TEXT: u32 = 0xf7fbff;
 const DIM: u32 = 0xc3ccd1;
 const LINE: u32 = 0x41484e;
 const WHITE: u32 = 0xffffff;
-const PATHS: [&str; 3] = ["/v1", "/convert/v1", "/direct/v1"];
+const PATHS: [&str; 2] = ["/v1", "/direct/v1"];
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -252,11 +252,9 @@ impl App {
         EnableWindow(b, (self.pending.is_none()) as i32);
         if self.editing {
             let locked = self.service.is_some() || self.pending.is_some();
-            for id in [8, 9] {
-                let field = GetDlgItem(w, id);
-                if (GetWindowLongW(field, GWL_STYLE) & ES_READONLY != 0) != locked {
-                    SendMessageW(field, EM_SETREADONLY, locked as usize, 0);
-                }
+            let field = GetDlgItem(w, 8);
+            if (GetWindowLongW(field, GWL_STYLE) & ES_READONLY != 0) != locked {
+                SendMessageW(field, EM_SETREADONLY, locked as usize, 0);
             }
         }
         if button_text(b) != self.action() {
@@ -279,7 +277,7 @@ impl App {
         for id in [26, transparency::SLIDER] {
             ShowWindow(GetDlgItem(w, id), if edit { SW_SHOW } else { SW_HIDE });
         }
-        for id in 2..=9 {
+        for id in [2, 3, 4, 6, 7, 8] {
             ShowWindow(
                 GetDlgItem(w, id),
                 if (id >= 6) == edit { SW_SHOW } else { SW_HIDE },
@@ -290,7 +288,6 @@ impl App {
                 GetDlgItem(w, 8),
                 wide(&port(&self.data).to_string()).as_ptr(),
             );
-            SetWindowTextW(GetDlgItem(w, 9), wide(&config::rules(&self.data)).as_ptr());
         }
         self.refresh(w);
         SetFocus(GetDlgItem(w, if edit { transparency::SLIDER } else { 2 }));
@@ -335,7 +332,7 @@ impl App {
                     self.page = 0;
                     self.feedback.clear();
                     SetWindowTextW(GetDlgItem(w, 20), wide("返回首页").as_ptr());
-                    for id in 2..=5 {
+                    for id in 2..=4 {
                         ShowWindow(GetDlgItem(w, id), SW_HIDE);
                     }
                     for id in 21..=24 {
@@ -366,10 +363,10 @@ impl App {
             23 => self.page = self.page.saturating_sub(1),
             24 => self.page = (self.page + 1).min(LOG.snapshot().len().saturating_sub(1) / PAGE),
             2 => self.switch(w, true),
-            3..=5 => {
+            3..=4 => {
                 self.mode = (id - 3) as usize;
                 self.feedback.clear();
-                for n in 3..=5 {
+                for n in 3..=4 {
                     InvalidateRect(GetDlgItem(w, n), nil(), 0);
                 }
             }
@@ -381,24 +378,17 @@ impl App {
             6 => self.switch(w, false),
             7 => {
                 let port_text = button_text(GetDlgItem(w, 8));
-                let models = button_text(GetDlgItem(w, 9));
                 if self.pending.is_some() {
                     return Err("切换中，请稍后保存".into());
                 }
-                // 单独调整外观时保留原配置，不重写端口或规范化已有模型规则。
-                let mut next = if port_text == port(&self.data).to_string()
-                    && models == config::rules(&self.data)
-                {
-                    self.data.clone()
-                } else {
+                let next = config::edit(&self.data, &port_text, transparency::position(w))?;
+                if port(&next) != port(&self.data) {
                     if self.service.is_some() {
-                        return Err("修改端口或模型前请先停止网关".into());
+                        return Err("修改端口前请先停止网关".into());
                     }
-                    config::edit(&self.data, &port_text, &models)?
-                };
-                next["transparency"] = transparency::position(w).into();
-                if port(&next) != port(&self.data) && !config::free(port(&next)) {
-                    return Err("新端口已被占用，请换一个端口".into());
+                    if !config::free(port(&next)) {
+                        return Err("新端口已被占用，请换一个端口".into());
+                    }
                 }
                 config::save(&self.data, &next)?;
                 self.data = next;
@@ -501,13 +491,13 @@ impl App {
             return;
         }
         if self.editing {
-            c.label(16, 45, 70, "监听端口", 13, TEXT, true);
+            c.label(20, 55, 66, "监听端口", 13, TEXT, true);
             c.label(
                 198,
-                45,
+                55,
                 283,
                 if self.online() {
-                    "停止网关后可修改端口和模型"
+                    "停止网关后可修改端口"
                 } else {
                     "可用端口 1024 – 65535"
                 },
@@ -515,10 +505,10 @@ impl App {
                 DIM,
                 false,
             );
-            c.label(16, 75, 70, "转换模型", 13, TEXT, true);
-            c.label(16, 119, 70, "透明度", 13, TEXT, true);
+            c.block(rect(20, 93, 460, 1), LINE, 0);
+            c.label(20, transparency::TOP, 66, "透明度", 13, TEXT, true);
             c.text(
-                rect(365, 119, 54, 24),
+                transparency::readout(),
                 &format!("{}%", transparency::position(w)),
                 14,
                 BLUE,
@@ -529,15 +519,7 @@ impl App {
             if feedback {
                 c.label(16, 156, 320, &self.feedback, 13, BLUE, false)
             } else {
-                c.label(
-                    16,
-                    156,
-                    320,
-                    "模型每行一个，末尾可用 * 匹配前缀",
-                    12,
-                    DIM,
-                    false,
-                );
+                c.label(16, 156, 320, "向右拖动更透明，最高 70%", 12, DIM, false);
             }
             return;
         }
@@ -572,7 +554,7 @@ impl App {
             String::new()
         };
         c.block(rect(20, 148, 460, 1), LINE, 0);
-        c.text(rect(260, 119, 219, 24), &hint, 12, DIM, false, false, false);
+        c.text(rect(211, 119, 268, 24), &hint, 12, DIM, false, false, false);
     }
 }
 unsafe fn button_text(w: HWND) -> String {
@@ -614,23 +596,17 @@ unsafe fn add_controls(w: HWND) {
         (22, "清空", 286, 154, 56, 27),
         (23, "上一页", 348, 154, 69, 27),
         (24, "下一页", 423, 154, 69, 27),
-        (3, "自动转换", 14, 119, 76, 25),
-        (4, "强制转换", 92, 119, 76, 25),
-        (5, "直接转发", 170, 119, 76, 25),
+        (3, "全模型转换", 14, 119, 94, 25),
+        (4, "直接转发", 112, 119, 82, 25),
         (25, "复制", 425, 153, 60, 25),
         (6, "取消", 345, 154, 66, 27),
         (7, "保存", 419, 154, 73, 27),
-        (8, "", 88, 45, 98, 24),
-        (9, "", 88, 74, 395, 41),
-        (26, "默认", 424, 119, 59, 24),
+        (8, "", 88, 55, 98, 24),
+        (26, "默认", 424, transparency::TOP, 59, 24),
     ] {
-        let edit = matches!(id, 8 | 9);
+        let edit = id == 8;
         let style = if edit {
-            if id == 9 {
-                WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32
-            } else {
-                ES_AUTOHSCROLL as u32
-            }
+            ES_AUTOHSCROLL as u32
         } else {
             BS_OWNERDRAW as u32
         };
@@ -641,7 +617,7 @@ unsafe fn add_controls(w: HWND) {
             WS_TABSTOP
                 | WS_CHILD
                 | style
-                | if id <= 5 || id == 20 || id == 25 {
+                | if id <= 4 || id == 20 || id == 25 {
                     WS_VISIBLE
                 } else {
                     0
@@ -669,7 +645,7 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
     let c = Canvas(d.hDC);
     let id = d.CtlID;
     let t = button_text(d.hwndItem);
-    let selected = (3..=5).contains(&id)
+    let selected = (3..=4).contains(&id)
         && STATE.with(|s| {
             s.try_borrow()
                 .ok()
@@ -679,7 +655,7 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
         1 if t == "停止网关" => (0x384147, 0.9, WHITE),
         1 | 7 => (BLUE, 0.96, 0x10231f),
         _ if selected => (0x37554f, 0.94, 0xc1fff4),
-        3..=5 => (0, 0., DIM),
+        3..=4 => (0, 0., DIM),
         25 => (0x35423f, 0.9, BLUE),
         _ => (0x343a40, 0.78, TEXT),
     };
@@ -772,7 +748,7 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 let show = STATE.with(|s| {
                     let mut a = s.borrow_mut();
                     let a = a.as_mut().unwrap();
-                    if (3..=5).contains(&command) {
+                    if (3..=4).contains(&command) {
                         let addr = a.address((command - 3) as usize);
                         if let Err(e) = copy(w, &addr) {
                             a.notice(&e);

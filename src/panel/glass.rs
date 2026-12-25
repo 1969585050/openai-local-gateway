@@ -29,7 +29,7 @@ fn background(x: i32, y: i32, page: u8) -> u32 {
     )
 }
 pub(super) fn slider_background() -> u32 {
-    background(88, 119, 2)
+    background(88, transparency::TOP, 2)
 }
 static PAGES: [OnceLock<Vec<u32>>; 3] = [const { OnceLock::new() }; 3];
 fn page_pixels(page: usize) -> &'static [u32] {
