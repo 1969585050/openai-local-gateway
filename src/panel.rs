@@ -1,6 +1,8 @@
+use crate::legacy;
 use crate::{config, server::Service, tray};
 use config::{port, Status};
 use serde_json::Value;
+use std::sync::mpsc;
 use std::{
     cell::RefCell,
     mem::zeroed,
@@ -121,6 +123,8 @@ struct App {
     editing: bool,
     feedback: String,
     until: Instant,
+    legacy: bool,
+    pending: Option<mpsc::Receiver<Result<(), String>>>,
     service: Option<Service>,
     edit_font: HFONT,
 }
@@ -137,7 +141,11 @@ impl App {
         self.until = Instant::now() + Duration::from_secs(4);
     }
     fn action(&self) -> &'static str {
-        if self.online() {
+        if self.pending.is_some() {
+            "切换中…"
+        } else if self.legacy {
+            "结束并启动"
+        } else if self.online() {
             "停止网关"
         } else {
             "启动网关"
@@ -149,6 +157,27 @@ impl App {
             self.notice("网关已意外停止");
             ShowWindow(w, SW_RESTORE);
         }
+        if let Some(rx) = &self.pending {
+            let result = match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("切换失败，请重试".into())),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.pending = None;
+                match result.and_then(|_| Service::start(self.data.clone())) {
+                    Ok(svc) => {
+                        self.service = Some(svc);
+                        self.notice("旧端口已释放，新网关已启动");
+                    }
+                    Err(e) => {
+                        self.notice(&e);
+                        ShowWindow(w, SW_RESTORE);
+                    }
+                }
+            }
+        }
+        self.legacy = self.service.is_none() && legacy::detected(port(&self.data));
         self.status = self
             .service
             .as_ref()
@@ -157,6 +186,7 @@ impl App {
     }
     unsafe fn refresh(&self, w: HWND) {
         let b = GetDlgItem(w, 1);
+        EnableWindow(b, (self.pending.is_none()) as i32);
         if button_text(b) != self.action() {
             SetWindowTextW(b, wide(self.action()).as_ptr());
             InvalidateRect(b, nil(), 0);
@@ -185,6 +215,9 @@ impl App {
     unsafe fn command(&mut self, w: HWND, id: i32) -> Result<(), String> {
         match id {
             1 => {
+                if self.pending.is_some() {
+                    return Ok(());
+                }
                 if let Some(service) = &self.service {
                     if service.stats.health()["active"] != 0 {
                         return Err("当前有请求正在处理，完成后再停止".into());
@@ -194,7 +227,18 @@ impl App {
                     if config::config()? != self.data {
                         return Err("配置已变更，请重新打开面板".into());
                     }
-                    self.service = Some(Service::start(self.data.clone())?);
+                    let p = port(&self.data);
+                    if !config::free(p) {
+                        let (tx, rx) = mpsc::channel();
+                        std::thread::Builder::new()
+                            .spawn(move || {
+                                let _ = tx.send(legacy::release(p));
+                            })
+                            .map_err(|e| e.to_string())?;
+                        self.pending = Some(rx);
+                    } else {
+                        self.service = Some(Service::start(self.data.clone())?);
+                    }
                 }
                 self.feedback.clear();
                 self.tick(w);
@@ -212,6 +256,9 @@ impl App {
                     &button_text(GetDlgItem(w, 8)),
                     &button_text(GetDlgItem(w, 9)),
                 )?;
+                if self.pending.is_some() {
+                    return Err("切换中，请稍后保存".into());
+                }
                 if self.service.is_some() {
                     return Err("请先停止网关，再保存配置".into());
                 }
@@ -220,6 +267,7 @@ impl App {
                 }
                 config::save(&self.data, &next)?;
                 self.data = next;
+                self.tick(w);
 
                 self.switch(w, false);
                 self.notice("配置已保存，启动网关后生效");
@@ -238,6 +286,8 @@ impl App {
         c.label(87, 19, 295, "OpenAI 本地网关", 21, WHITE, true);
         let (state, accent) = match self.status {
             Status::Online(_) => ("运行中", 0x77e7c0),
+            Status::Offline if self.pending.is_some() => ("切换中", 0xffba72),
+            Status::Offline if self.legacy => ("旧版运行", 0xffba72),
             Status::Offline => ("已停止", 0xb5c4dc),
         };
         c.block(rect(89, 59, 8, 8), accent, 4);
@@ -342,6 +392,11 @@ impl App {
                         if status >= 400 { 0xb43d30 } else { DIM },
                     )
                 }
+                _ if self.pending.is_some() => ("正在检查占用，等待端口释放…".into(), DIM),
+                _ if self.legacy => (
+                    "启动时将自动结束空闲的旧网关，正在处理请求时不会切换".into(),
+                    0x995000,
+                ),
                 _ => ("启动后可查看本次运行统计".into(), DIM),
             }
         };
@@ -439,6 +494,7 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
     let id = d.CtlID;
     let t = button_text(d.hwndItem);
     let (bg, fg) = match id {
+        1 if t == "结束并启动" => (0xffdc9b, 0x663900),
         1 if t == "停止网关" => (0xffe6e2, 0x992e26),
         1 => (0x7ce7c5, NAVY),
         2 => (0x304b6b, WHITE),
@@ -474,6 +530,9 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
 unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
+            if STATE.with(|s| s.borrow().as_ref().unwrap().pending.is_some()) {
+                return 0;
+            }
             let running = STATE.with(|s| s.borrow().as_ref().unwrap().online());
             if running {
                 if tray::add(w) {
@@ -509,6 +568,9 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 return 0;
             }
             if command == 11 {
+                if STATE.with(|s| s.borrow().as_ref().unwrap().pending.is_some()) {
+                    return 0;
+                }
                 if STATE.with(|s| {
                     s.borrow()
                         .as_ref()
@@ -644,6 +706,8 @@ pub fn run() {
                 editing: false,
                 feedback: String::new(),
                 until: Instant::now(),
+                legacy: false,
+                pending: None,
                 service: None,
                 edit_font,
             })
