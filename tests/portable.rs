@@ -81,6 +81,8 @@ fn standalone() {
             SendMessageW(GetDlgItem(w, id), BM_CLICK, 0, 0);
         };
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_ne!(SendMessageW(w, WM_GETICON, ICON_SMALL as usize, 0), 0);
+        assert_ne!(GetClassLongPtrW(w, GCLP_HICON), 0);
         let mut bounds = std::mem::zeroed();
         assert_ne!(GetWindowRect(w, &mut bounds), 0);
         assert!(bounds.right - bounds.left <= 600 && bounds.bottom - bounds.top <= 300);

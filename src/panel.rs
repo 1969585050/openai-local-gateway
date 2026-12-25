@@ -1,3 +1,4 @@
+mod glass;
 use crate::journal::LOG;
 use crate::legacy;
 use crate::{config, server::Service, tray};
@@ -18,7 +19,6 @@ use windows_sys::Win32::{
 };
 const W: i32 = 572;
 const H: i32 = 236;
-const CHART: u32 = 0x242830;
 const PAGE: usize = 4;
 fn blend(a: u32, b: u32, t: f64) -> u32 {
     let mut out = 0;
@@ -28,12 +28,10 @@ fn blend(a: u32, b: u32, t: f64) -> u32 {
     }
     out
 }
-const NAVY: u32 = 0x192a43;
-const BLUE: u32 = 0x215fca;
-const TEXT: u32 = 0x192941;
-const DIM: u32 = 0x596d85;
-const LINE: u32 = 0xe0e7f1;
-const BG: u32 = 0xf3f6fa;
+const BLUE: u32 = 0x91eaff;
+const TEXT: u32 = 0xf7fbff;
+const DIM: u32 = 0xd1def0;
+const LINE: u32 = 0x466081;
 const WHITE: u32 = 0xffffff;
 const PATHS: [&str; 3] = ["/v1", "/convert/v1", "/direct/v1"];
 fn wide(s: &str) -> Vec<u16> {
@@ -81,7 +79,7 @@ struct Canvas(HDC);
 impl Canvas {
     unsafe fn performance(&self, rows: &[crate::journal::Row]) {
         let p = crate::performance::Summary::from_rows(rows);
-        self.block(rect(10, 46, 552, 72), CHART, 8);
+
         for (i, (title, value, ink)) in [
             ("平均耗时", p.avg, 0x49d4f6),
             ("平均首字", p.first, 0xb49aff),
@@ -90,12 +88,9 @@ impl Canvas {
         .iter()
         .enumerate()
         {
-            let x = 10 + i as i32 * 184;
-            if i > 0 {
-                self.block(rect(x, 47, 1, 70), 0x3b424e, 0)
-            }
+            let x = 10 + i as i32 * 186;
             self.block(rect(x + 10, 58, 6, 6), *ink, 3);
-            self.label(x + 21, 49, 135, title, 12, 0xc7d0db, false);
+            self.label(x + 21, 49, 135, title, 12, 0xe8f3ff, false);
             self.text(
                 rect(x + 9, 70, 93, 34),
                 value,
@@ -107,7 +102,7 @@ impl Canvas {
             );
             let values = &p.series[i];
             if values.is_empty() {
-                self.block(rect(x + 99, 102, 75, 1), 0x404956, 0);
+                self.block(rect(x + 99, 102, 75, 1), 0x6983a3, 0);
                 continue;
             }
             let peak = values.iter().copied().fold(1f64, f64::max);
@@ -130,7 +125,11 @@ impl Canvas {
                             self.0,
                             left + dx,
                             base - h,
-                            color(blend(CHART, *ink, 0.28 * h as f64 / height as f64)),
+                            color(blend(
+                                glass::chart_pixel(left + dx, base - h),
+                                *ink,
+                                0.28 * h as f64 / height as f64,
+                            )),
                         );
                     }
                     let last = prev.unwrap_or(y);
@@ -413,13 +412,21 @@ impl App {
         Ok(())
     }
     unsafe fn draw(&self, c: &Canvas) {
-        c.block(rect(0, 0, W, H), BG, 0);
-        c.block(rect(0, 0, W, 40), NAVY, 0);
+        glass::draw(
+            c.0,
+            if self.logs {
+                1
+            } else if self.editing {
+                2
+            } else {
+                0
+            },
+        );
         let (state, accent) = match self.status {
             Status::Online(_) => ("运行中", 0x77e7c0),
             Status::Offline if self.pending.is_some() => ("切换中", 0xffba72),
             Status::Offline if self.legacy => ("旧版运行", 0xffba72),
-            _ => ("已停止", 0xc2cede),
+            _ => ("已停止", 0xdbdfec),
         };
         c.block(rect(15, 16, 8, 8), accent, 4);
         c.label(30, 8, 70, state, 14, accent, true);
@@ -427,7 +434,7 @@ impl App {
             rect(105, 8, 160, 24),
             &format!("127.0.0.1:{}", port(&self.data)),
             14,
-            0xd2dded,
+            0xf3f9ff,
             false,
             true,
             false,
@@ -435,7 +442,7 @@ impl App {
         let feedback = Instant::now() < self.until && !self.feedback.is_empty();
         if self.logs {
             let rows = LOG.snapshot();
-            c.block(rect(10, 48, 552, 141), WHITE, 7);
+
             if rows.is_empty() {
                 c.text(
                     rect(18, 90, 536, 50),
@@ -454,8 +461,8 @@ impl App {
                 }
                 let ink = match r.code {
                     0 => BLUE,
-                    200..=299 => 0x087b57,
-                    _ => 0xb43d30,
+                    200..=299 => 0x72fbd0,
+                    _ => 0xff9a9f,
                 };
                 c.label(20, y + 5, 64, &r.time, 12, DIM, false);
                 c.label(
@@ -520,7 +527,7 @@ impl App {
             return;
         }
         c.performance(&LOG.snapshot());
-        c.block(rect(10, 162, 552, 39), WHITE, 7);
+
         c.text(
             rect(23, 169, 440, 24),
             &self.address(self.mode),
@@ -611,7 +618,7 @@ unsafe fn add_controls(w: HWND) {
             BS_OWNERDRAW as u32
         };
         let child = CreateWindowExW(
-            if edit { WS_EX_CLIENTEDGE } else { 0 },
+            0,
             wide(if edit { "EDIT" } else { "BUTTON" }).as_ptr(),
             wide(t).as_ptr(),
             WS_TABSTOP
@@ -635,6 +642,7 @@ unsafe fn add_controls(w: HWND) {
             STATE.with(|s| {
                 let f = s.borrow().as_ref().unwrap().edit_font;
                 SendMessageW(child, WM_SETFONT, f as usize, 0);
+                SendMessageW(child, EM_SETMARGINS, 3, 0x00060006);
             });
         }
     }
@@ -643,36 +651,27 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
     let c = Canvas(d.hDC);
     let id = d.CtlID;
     let t = button_text(d.hwndItem);
-    let (bg, fg) = match id {
-        1 if t == "结束并启动" => (0xffdc9b, 0x663900),
-        1 if t == "停止网关" => (0xffe6e2, 0x992e26),
-        1 => (0x7ce7c5, NAVY),
-        2 | 20 => (0x304b6b, WHITE),
-        22 => (0xffe6e2, 0x992e26),
-        3..=5
-            if STATE.with(|s| {
-                s.try_borrow()
-                    .ok()
-                    .is_some_and(|a| a.as_ref().is_some_and(|a| a.mode == id as usize - 3))
-            }) =>
-        {
-            (BLUE, WHITE)
-        }
-        3..=5 => (0xe3e9f2, TEXT),
-        7 => (BLUE, WHITE),
-        _ => (0xeaf2ff, BLUE),
+    let selected = (3..=5).contains(&id)
+        && STATE.with(|s| {
+            s.try_borrow()
+                .ok()
+                .is_some_and(|a| a.as_ref().is_some_and(|a| a.mode == id as usize - 3))
+        });
+    let (tint, alpha, fg) = match id {
+        1 if t == "结束并启动" => (0xffc576, 0.94, 0x442705),
+        1 if t == "停止网关" => (0x9e2442, 0.82, WHITE),
+        1 => (0x62f0d5, 0.94, 0x042d33),
+        22 => (0x902443, 0.76, WHITE),
+        7 | 25 => (0xb9eaff, 0.89, 0x092d59),
+        _ if selected => (0x9aeeff, 0.94, 0x072c49),
+        _ => (0x0a1835, 0.52, WHITE),
     };
-    c.block(
-        d.rcItem,
-        match id {
-            1 | 2 | 20 => NAVY,
-            25 => WHITE,
-            _ => BG,
-        },
-        0,
-    );
     let pressed = d.itemState & ODS_SELECTED != 0;
-    c.block(d.rcItem, if pressed { 0x4470b2 } else { bg }, 7);
+    if pressed {
+        glass::button(d, 0x1c4977, 0.9)
+    } else {
+        glass::button(d, tint, alpha)
+    }
     c.text(
         d.rcItem,
         &t,
@@ -682,11 +681,6 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
         false,
         true,
     );
-    if d.itemState & ODS_FOCUS != 0 && d.itemState & ODS_NOFOCUSRECT == 0 {
-        let mut r = d.rcItem;
-        InflateRect(&mut r, -3, -3);
-        DrawFocusRect(d.hDC, &r);
-    }
 }
 unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -810,6 +804,13 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             });
             0
         }
+        WM_CTLCOLOREDIT => {
+            let dc = wp as HDC;
+            SetBkColor(dc, color(0x142541));
+            SetTextColor(dc, color(TEXT));
+            SetDCBrushColor(dc, color(0x142541));
+            GetStockObject(DC_BRUSH) as isize
+        }
         WM_DRAWITEM => {
             draw_button(&*(lp as *const DRAWITEMSTRUCT));
             1
@@ -895,7 +896,7 @@ pub fn run() {
             lpfnWndProc: Some(proc),
             hInstance: inst,
             hCursor: LoadCursorW(nil(), IDC_ARROW),
-            hIcon: LoadIconW(nil(), IDI_APPLICATION),
+            hIcon: tray::app_icon(GetSystemMetrics(SM_CXICON)),
             lpszClassName: class.as_ptr(),
             ..zeroed()
         };
@@ -920,6 +921,20 @@ pub fn run() {
         );
         if w.is_null() {
             return;
+        }
+        SendMessageW(
+            w,
+            WM_SETICON,
+            ICON_SMALL as usize,
+            tray::app_icon(GetSystemMetrics(SM_CXSMICON)) as isize,
+        );
+        use windows_sys::Win32::Graphics::Dwm::*;
+        for (key, value) in [
+            (DWMWA_USE_IMMERSIVE_DARK_MODE, 1u32),
+            (DWMWA_CAPTION_COLOR, color(0x17223b)),
+            (DWMWA_TEXT_COLOR, color(WHITE)),
+        ] {
+            DwmSetWindowAttribute(w, key as u32, (&value as *const u32).cast(), 4);
         }
         ShowWindow(w, SW_SHOW);
         let restart = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());

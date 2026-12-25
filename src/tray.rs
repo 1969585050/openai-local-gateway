@@ -6,6 +6,22 @@ use windows_sys::Win32::{
     Foundation::*,
     UI::{Shell::*, WindowsAndMessaging::*},
 };
+pub unsafe fn app_icon(size: i32) -> HICON {
+    let module = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null_mut());
+    let h = LoadImageW(
+        module,
+        101usize as *const u16,
+        IMAGE_ICON,
+        size,
+        size,
+        LR_SHARED,
+    );
+    if h.is_null() {
+        LoadIconW(null_mut(), IDI_APPLICATION)
+    } else {
+        h
+    }
+}
 pub const MESSAGE: u32 = WM_APP + 1;
 pub unsafe fn icon(w: HWND, op: u32) -> bool {
     let mut d: NOTIFYICONDATAW = zeroed();
@@ -14,7 +30,7 @@ pub unsafe fn icon(w: HWND, op: u32) -> bool {
     d.uID = 1;
     d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     d.uCallbackMessage = MESSAGE;
-    d.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+    d.hIcon = app_icon(GetSystemMetrics(SM_CXSMICON));
     let tip: Vec<_> = "OpenAI 本地网关 · 双击打开面板".encode_utf16().collect();
     d.szTip[..tip.len()].copy_from_slice(&tip);
     Shell_NotifyIconW(op, &d) != 0
