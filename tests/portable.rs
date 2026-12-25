@@ -81,6 +81,12 @@ fn standalone() {
             SendMessageW(GetDlgItem(w, id), BM_CLICK, 0, 0);
         };
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let mut bounds = std::mem::zeroed();
+        assert_ne!(GetWindowRect(w, &mut bounds), 0);
+        assert!(bounds.right - bounds.left <= 600 && bounds.bottom - bounds.top <= 300);
+        click(4);
+        click(5);
+        click(3);
         click(20);
         assert_ne!(IsWindowVisible(GetDlgItem(w, 22)), 0);
         click(24);

@@ -16,8 +16,18 @@ use windows_sys::Win32::{
     System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*},
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
-const W: i32 = 632;
-const H: i32 = 610;
+const W: i32 = 572;
+const H: i32 = 236;
+const CHART: u32 = 0x242830;
+const PAGE: usize = 4;
+fn blend(a: u32, b: u32, t: f64) -> u32 {
+    let mut out = 0;
+    for shift in [0, 8, 16] {
+        let ch = |v: u32| ((v >> shift) & 255u32) as f64;
+        out |= ((ch(a) * (1. - t) + ch(b) * t) as u32) << shift;
+    }
+    out
+}
 const NAVY: u32 = 0x192a43;
 const BLUE: u32 = 0x215fca;
 const TEXT: u32 = 0x192941;
@@ -69,75 +79,76 @@ unsafe fn font(sz: i32, bold: bool, mono: bool) -> HFONT {
 }
 struct Canvas(HDC);
 impl Canvas {
-    unsafe fn performance(&self, y: i32, rows: &[crate::journal::Row]) {
+    unsafe fn performance(&self, rows: &[crate::journal::Row]) {
         let p = crate::performance::Summary::from_rows(rows);
-        self.block(rect(22, y, 588, 100), WHITE, 12);
-        self.label(39, y + 9, 110, "响应耗时", 14, TEXT, true);
-        self.label(
-            137,
-            y + 9,
-            92,
-            &format!("最近 {} 次", p.samples.len()),
-            12,
-            DIM,
-            false,
-        );
-        let peak = p.samples.iter().map(|v| v.0).max().unwrap_or(0);
-        if !p.samples.is_empty() {
-            self.label(220, y + 9, 94, &format!("峰值 {} ms", peak), 12, DIM, false);
-        }
-        self.block(rect(40, y + 83, 263, 1), LINE, 0);
-        self.block(rect(40, y + 60, 263, 1), BG, 0);
-        if p.samples.is_empty() {
-            self.text(
-                rect(40, y + 43, 263, 34),
-                "等待请求数据",
-                13,
-                DIM,
-                false,
-                false,
-                true,
-            );
-        }
-        for (i, (ms, ok)) in p.samples.iter().enumerate() {
-            let h = ((*ms * 45 / peak.max(1)) as i32).max(4);
-            self.block(
-                rect(40 + 11 * i as i32, y + 83 - h, 8, h),
-                if *ok {
-                    if i + 1 == p.samples.len() {
-                        BLUE
-                    } else {
-                        0x80abef
-                    }
-                } else {
-                    0xd44047
-                },
-                3,
-            );
-        }
-        self.block(rect(314, y + 14, 1, 72), LINE, 0);
-        for (i, (title, val)) in [
-            ("平均耗时", p.avg),
-            ("平均首字", p.first),
-            ("输出 tok/s", p.speed),
+        self.block(rect(10, 46, 552, 72), CHART, 8);
+        for (i, (title, value, ink)) in [
+            ("平均耗时", p.avg, 0x49d4f6),
+            ("平均首字", p.first, 0xb49aff),
+            ("输出 tok/s", p.speed, 0x4ee6ae),
         ]
         .iter()
         .enumerate()
         {
-            let x = 319 + 95 * i as i32;
-            self.text(rect(x, y + 16, 95, 24), title, 13, DIM, false, false, true);
+            let x = 10 + i as i32 * 184;
+            if i > 0 {
+                self.block(rect(x, 47, 1, 70), 0x3b424e, 0)
+            }
+            self.block(rect(x + 10, 58, 6, 6), *ink, 3);
+            self.label(x + 21, 49, 135, title, 12, 0xc7d0db, false);
             self.text(
-                rect(x, y + 43, 95, 34),
-                val,
-                17,
-                if i == 2 { 0x087b57 } else { TEXT },
-                true,
-                true,
-                true,
+                rect(x + 9, 70, 93, 34),
+                value,
+                19,
+                WHITE,
+                false,
+                false,
+                false,
             );
+            let values = &p.series[i];
+            if values.is_empty() {
+                self.block(rect(x + 99, 102, 75, 1), 0x404956, 0);
+                continue;
+            }
+            let peak = values.iter().copied().fold(1f64, f64::max);
+            let width = scale(76);
+            let height = scale(40);
+            let base = scale(108);
+            let left = scale(x + 97);
+            let mut prev = None;
+            // 逐列线性插值，仅连接实际样本，曲线下方淡出。
+            for dx in 0..=width {
+                let pos = dx as f64 * (values.len() - 1) as f64 / width as f64;
+                let k = pos.floor() as usize;
+                let a = values[k];
+                let b = values.get(k + 1).copied().unwrap_or(a);
+                let v = a + (b - a) * pos.fract();
+                let y = (v / peak * height as f64).round() as i32;
+                if values.len() > 1 {
+                    for h in 0..y {
+                        SetPixelV(
+                            self.0,
+                            left + dx,
+                            base - h,
+                            color(blend(CHART, *ink, 0.28 * h as f64 / height as f64)),
+                        );
+                    }
+                    let last = prev.unwrap_or(y);
+                    for h in y.min(last)..=y.max(last) {
+                        SetPixelV(self.0, left + dx, base - h, color(*ink));
+                    }
+                    prev = Some(y);
+                }
+                if dx == width {
+                    self.block(
+                        rect(x + 171, 106 - (40. * v / peak).round() as i32, 5, 5),
+                        *ink,
+                        3,
+                    );
+                }
+            }
         }
     }
-
     unsafe fn block(&self, r: RECT, bg: u32, radius: i32) {
         let brush = CreateSolidBrush(color(bg));
         let old = SelectObject(self.0, brush);
@@ -193,6 +204,7 @@ struct App {
     editing: bool,
     logs: bool,
     page: usize,
+    mode: usize,
     feedback: String,
     until: Instant,
     legacy: bool,
@@ -267,6 +279,7 @@ impl App {
     }
     unsafe fn switch(&mut self, w: HWND, edit: bool) {
         self.logs = false;
+        ShowWindow(GetDlgItem(w, 25), if edit { SW_HIDE } else { SW_SHOW });
         for id in 21..=24 {
             ShowWindow(GetDlgItem(w, id), SW_HIDE);
         }
@@ -326,6 +339,7 @@ impl App {
                     self.switch(w, false)
                 } else {
                     self.logs = true;
+                    ShowWindow(GetDlgItem(w, 25), SW_HIDE);
                     self.page = 0;
                     self.feedback.clear();
                     SetWindowTextW(GetDlgItem(w, 20), wide("返回首页").as_ptr());
@@ -358,12 +372,18 @@ impl App {
                 self.notice("已清空日志");
             }
             23 => self.page = self.page.saturating_sub(1),
-            24 => self.page = (self.page + 1).min(LOG.snapshot().len().saturating_sub(1) / 5),
+            24 => self.page = (self.page + 1).min(LOG.snapshot().len().saturating_sub(1) / PAGE),
             2 => self.switch(w, true),
             3..=5 => {
-                let addr = self.address((id - 3) as usize);
-                copy(w, &addr)?;
-                self.notice(&format!("已复制  {addr}"));
+                self.mode = (id - 3) as usize;
+                self.feedback.clear();
+                for n in 3..=5 {
+                    InvalidateRect(GetDlgItem(w, n), nil(), 0);
+                }
+            }
+            25 => {
+                copy(w, &self.address(self.mode))?;
+                self.notice("地址已复制");
             }
             6 => self.switch(w, false),
             7 => {
@@ -394,22 +414,17 @@ impl App {
     }
     unsafe fn draw(&self, c: &Canvas) {
         c.block(rect(0, 0, W, H), BG, 0);
-        c.block(rect(0, 0, W, 98), NAVY, 0);
-        c.block(rect(24, 24, 48, 48), 0x2b4564, 13);
-        for (x, h) in [(36, 12), (46, 25), (56, 18)] {
-            c.block(rect(x, 48 - h / 2, 5, h), 0x71e4c3, 3)
-        }
-        c.label(87, 19, 295, "OpenAI 本地网关", 21, WHITE, true);
+        c.block(rect(0, 0, W, 40), NAVY, 0);
         let (state, accent) = match self.status {
             Status::Online(_) => ("运行中", 0x77e7c0),
             Status::Offline if self.pending.is_some() => ("切换中", 0xffba72),
             Status::Offline if self.legacy => ("旧版运行", 0xffba72),
-            Status::Offline => ("已停止", 0xb5c4dc),
+            _ => ("已停止", 0xc2cede),
         };
-        c.block(rect(89, 59, 8, 8), accent, 4);
-        c.label(105, 51, 69, state, 13, accent, true);
+        c.block(rect(15, 16, 8, 8), accent, 4);
+        c.label(30, 8, 70, state, 14, accent, true);
         c.text(
-            rect(174, 51, 150, 24),
+            rect(105, 8, 160, 24),
             &format!("127.0.0.1:{}", port(&self.data)),
             14,
             0xd2dded,
@@ -417,223 +432,126 @@ impl App {
             true,
             false,
         );
+        let feedback = Instant::now() < self.until && !self.feedback.is_empty();
         if self.logs {
             let rows = LOG.snapshot();
-            c.label(
-                26,
-                117,
-                325,
-                &format!("请求日志  ·  {} / 200", rows.len()),
-                17,
-                TEXT,
-                true,
-            );
-            c.performance(156, &rows);
-            c.block(rect(22, 272, 588, 268), WHITE, 10);
+            c.block(rect(10, 48, 552, 141), WHITE, 7);
             if rows.is_empty() {
                 c.text(
-                    rect(32, 361, 568, 50),
+                    rect(18, 90, 536, 50),
                     "暂无请求",
-                    18,
-                    TEXT,
-                    true,
-                    false,
-                    true,
-                );
-                c.text(
-                    rect(32, 405, 568, 28),
-                    "客户端通过网关发送请求后，日志会自动显示",
-                    14,
+                    15,
                     DIM,
                     false,
                     false,
                     true,
                 );
             }
-            for (i, row) in rows.iter().skip(self.page * 5).take(5).enumerate() {
-                let y = 275 + 52 * i as i32;
+            for (i, r) in rows.iter().skip(self.page * PAGE).take(PAGE).enumerate() {
+                let y = 49 + i as i32 * 35;
                 if i > 0 {
-                    c.block(rect(36, y, 560, 1), LINE, 0)
+                    c.block(rect(22, y, 527, 1), LINE, 0)
                 }
-                let ink = match row.code {
+                let ink = match r.code {
                     0 => BLUE,
                     200..=299 => 0x087b57,
                     _ => 0xb43d30,
                 };
-                c.text(
-                    rect(38, y + 4, 84, 22),
-                    &row.time,
-                    14,
-                    DIM,
-                    false,
-                    true,
-                    false,
-                );
+                c.label(20, y + 5, 64, &r.time, 12, DIM, false);
                 c.label(
-                    128,
-                    y + 3,
-                    314,
-                    if row.model == "—" {
-                        &row.endpoint
+                    90,
+                    y + 5,
+                    148,
+                    if r.model == "—" {
+                        &r.endpoint
                     } else {
-                        &row.model
+                        &r.model
                     },
-                    14,
+                    13,
                     TEXT,
                     true,
                 );
-                c.label(452, y + 3, 144, &row.status, 14, ink, true);
-                c.label(38, y + 24, 88, row.mode, 13, BLUE, false);
-                c.label(
-                    128,
-                    y + 24,
-                    220,
-                    if row.model == "—" {
-                        "—"
-                    } else {
-                        &row.endpoint
-                    },
-                    13,
-                    DIM,
-                    false,
-                );
-                c.label(452, y + 24, 144, &row.elapsed(), 13, DIM, false);
-                c.label(352, y + 24, 96, &row.tokens(), 12, BLUE, false);
+                c.label(239, y + 5, 65, r.mode, 12, DIM, false);
+                c.label(307, y + 5, 87, &r.status, 12, ink, true);
+                c.label(397, y + 5, 76, &r.elapsed(), 12, TEXT, false);
+                c.label(476, y + 5, 78, &r.tokens(), 12, DIM, false);
             }
-            if Instant::now() < self.until && !self.feedback.is_empty() {
-                c.label(26, 563, 386, &self.feedback, 13, BLUE, false)
-            } else {
-                c.label(
-                    26,
-                    563,
-                    385,
-                    &format!(
-                        "第 {} / {} 页    ·    仅保存在内存，退出后清空",
-                        self.page + 1,
-                        rows.len().div_ceil(5).max(1)
-                    ),
-                    13,
-                    DIM,
-                    false,
-                )
-            }
+            let page = format!(
+                "{} 条   ·   第 {} / {} 页",
+                rows.len(),
+                self.page + 1,
+                rows.len().div_ceil(PAGE).max(1)
+            );
+            c.label(
+                15,
+                202,
+                210,
+                if feedback { &self.feedback } else { &page },
+                13,
+                DIM,
+                false,
+            );
             return;
         }
         if self.editing {
-            c.label(26, 116, 400, "网关设置", 18, TEXT, true);
-            c.label(26, 153, 120, "监听端口", 14, TEXT, true);
-            c.label(285, 153, 320, "仅限本机  ·  1024 – 65535", 13, DIM, false);
-            c.label(26, 202, 120, "转换模型", 14, TEXT, true);
+            c.label(16, 54, 78, "监听端口", 13, TEXT, true);
             c.label(
-                26,
-                464,
-                585,
-                "每行一个模型，末尾可用 * 匹配前缀。其他模型直接转发。",
+                220,
+                54,
+                330,
+                "1024 – 65535   ·   停止网关后保存",
                 13,
                 DIM,
                 false,
             );
+            c.label(16, 96, 78, "转换模型", 13, TEXT, true);
             c.label(
-                26,
-                492,
-                575,
-                "保存前请先停止网关。更换端口后，客户端地址也需要更新。",
-                13,
+                100,
+                164,
+                440,
+                "每行一个模型，末尾可用 * 匹配前缀",
+                12,
                 DIM,
                 false,
             );
-        } else {
-            c.block(rect(22, 116, 588, 90), WHITE, 12);
-            for (i, (name, key)) in [
-                ("处理中", "active"),
-                ("协议转换", "converted"),
-                ("直接转发", "forwarded"),
-                ("工具调用", "toolCalls"),
-            ]
-            .iter()
-            .enumerate()
-            {
-                let x = 22 + i as i32 * 147;
-                if i != 0 {
-                    c.block(rect(x, 135, 1, 52), LINE, 0)
-                }
-                let number = if let Status::Online(v) = &self.status {
-                    v[*key].to_string()
-                } else {
-                    "—".into()
-                };
-                c.label(x + 21, 129, 119, name, 13, DIM, false);
-                c.text(
-                    rect(x + 20, 154, 122, 40),
-                    &number,
-                    26,
-                    if i == 1 { BLUE } else { TEXT },
-                    true,
-                    false,
-                    false,
-                );
+            if feedback {
+                c.label(16, 202, 373, &self.feedback, 13, BLUE, false)
             }
-            c.performance(218, &LOG.snapshot());
-            c.label(25, 333, 136, "接入地址", 17, TEXT, true);
-            c.label(398, 333, 218, "客户端选择 OpenAI 兼容接口", 13, DIM, false);
-            c.block(rect(22, 369, 588, 174), WHITE, 12);
-            for (i, name) in ["自动转换", "强制转换", "直接转发"].iter().enumerate() {
-                let y = 369 + i as i32 * 58;
-                if i > 0 {
-                    c.block(rect(40, y, 553, 1), LINE, 0)
-                }
-                c.label(42, y + 17, 95, name, 14, TEXT, true);
-                c.text(
-                    rect(143, y + 17, 363, 24),
-                    &self.address(i),
-                    15,
-                    0x3d5270,
-                    false,
-                    true,
-                    false,
-                );
-            }
+            return;
         }
-        let (hint, ink) = if Instant::now() < self.until && !self.feedback.is_empty() {
-            (self.feedback.clone(), BLUE)
-        } else if self.editing {
-            ("保留已配置的浏览器来源".into(), DIM)
-        } else {
-            match &self.status {
-                Status::Online(v) => {
-                    let status = v["lastStatus"].as_u64().unwrap_or(0);
-                    (
-                        if status == 0 {
-                            "等待首次请求".into()
-                        } else {
-                            format!("最近一次上游响应   HTTP {status}")
-                        },
-                        if status >= 400 { 0xb43d30 } else { DIM },
-                    )
-                }
-                _ if self.pending.is_some() => ("正在检查占用，等待端口释放…".into(), DIM),
-                _ if self.legacy => (
-                    "启动时将自动结束空闲的旧网关，正在处理请求时不会切换".into(),
-                    0x995000,
-                ),
-                _ => ("启动后可查看本次运行统计".into(), DIM),
-            }
-        };
-        c.label(
-            26,
-            563,
-            if self.editing { 368 } else { 455 },
-            &hint,
-            13,
-            ink,
+        c.performance(&LOG.snapshot());
+        c.block(rect(10, 162, 552, 39), WHITE, 7);
+        c.text(
+            rect(23, 169, 440, 24),
+            &self.address(self.mode),
+            15,
+            TEXT,
+            false,
+            true,
             false,
         );
-        if !self.editing {
-            c.label(467, 563, 160, "关闭面板不停止网关", 13, DIM, false);
-        }
+        let hint = if feedback {
+            self.feedback.clone()
+        } else if self.pending.is_some() {
+            "等待旧网关释放端口…".into()
+        } else if self.legacy {
+            "启动时将结束空闲的旧网关".into()
+        } else if let Status::Online(v) = &self.status {
+            let n = v["active"].as_u64().unwrap_or(0);
+            let code = v["lastStatus"].as_u64().unwrap_or(0);
+            if n > 0 {
+                format!("处理中  {n}")
+            } else if code > 0 {
+                format!("上次响应  HTTP {code}")
+            } else {
+                "等待请求".into()
+            }
+        } else {
+            String::new()
+        };
+        c.label(15, 205, 540, &hint, 12, DIM, false);
     }
 }
-
 unsafe fn button_text(w: HWND) -> String {
     let mut s = vec![0u16; GetWindowTextLengthW(w) as usize + 1];
     let n = GetWindowTextW(w, s.as_mut_ptr(), s.len() as i32);
@@ -666,20 +584,21 @@ unsafe fn copy(w: HWND, text: &str) -> Result<(), String> {
 }
 unsafe fn add_controls(w: HWND) {
     for (id, t, x, y, width, height) in [
-        (1, "重新检测", 498, 30, 108, 38),
-        (2, "设置", 427, 30, 62, 38),
-        (20, "请求日志", 331, 30, 87, 38),
-        (21, "复制全部", 434, 114, 94, 32),
-        (22, "清空", 539, 114, 68, 32),
-        (23, "上一页", 423, 556, 86, 34),
-        (24, "下一页", 521, 556, 86, 34),
-        (3, "复制", 520, 382, 70, 32),
-        (4, "复制", 520, 440, 70, 32),
-        (5, "复制", 520, 498, 70, 32),
-        (6, "取消", 403, 555, 85, 36),
-        (7, "保存配置", 498, 555, 109, 36),
-        (8, "", 143, 149, 129, 33),
-        (9, "", 143, 201, 463, 252),
+        (1, "启动网关", 468, 6, 94, 28),
+        (2, "设置", 403, 6, 58, 28),
+        (20, "请求日志", 310, 6, 85, 28),
+        (21, "复制全部", 241, 198, 88, 29),
+        (22, "清空", 336, 198, 59, 29),
+        (23, "上一页", 403, 198, 76, 29),
+        (24, "下一页", 486, 198, 76, 29),
+        (3, "自动转换", 11, 126, 92, 28),
+        (4, "强制转换", 109, 126, 92, 28),
+        (5, "直接转发", 207, 126, 92, 28),
+        (25, "复制", 488, 168, 66, 27),
+        (6, "取消", 400, 198, 66, 29),
+        (7, "保存", 475, 198, 83, 29),
+        (8, "", 99, 52, 110, 28),
+        (9, "", 99, 91, 457, 70),
     ] {
         let edit = matches!(id, 8 | 9);
         let style = if edit {
@@ -695,7 +614,14 @@ unsafe fn add_controls(w: HWND) {
             if edit { WS_EX_CLIENTEDGE } else { 0 },
             wide(if edit { "EDIT" } else { "BUTTON" }).as_ptr(),
             wide(t).as_ptr(),
-            WS_TABSTOP | WS_CHILD | style | if id <= 5 || id == 20 { WS_VISIBLE } else { 0 },
+            WS_TABSTOP
+                | WS_CHILD
+                | style
+                | if id <= 5 || id == 20 || id == 25 {
+                    WS_VISIBLE
+                } else {
+                    0
+                },
             scale(x),
             scale(y),
             scale(width),
@@ -723,6 +649,16 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
         1 => (0x7ce7c5, NAVY),
         2 | 20 => (0x304b6b, WHITE),
         22 => (0xffe6e2, 0x992e26),
+        3..=5
+            if STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .is_some_and(|a| a.as_ref().is_some_and(|a| a.mode == id as usize - 3))
+            }) =>
+        {
+            (BLUE, WHITE)
+        }
+        3..=5 => (0xe3e9f2, TEXT),
         7 => (BLUE, WHITE),
         _ => (0xeaf2ff, BLUE),
     };
@@ -730,7 +666,7 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
         d.rcItem,
         match id {
             1 | 2 | 20 => NAVY,
-            3..=5 => WHITE,
+            25 => WHITE,
             _ => BG,
         },
         0,
@@ -740,7 +676,7 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
     c.text(
         d.rcItem,
         &t,
-        14,
+        13,
         if pressed { WHITE } else { fg },
         true,
         false,
@@ -825,6 +761,15 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 let show = STATE.with(|s| {
                     let mut a = s.borrow_mut();
                     let a = a.as_mut().unwrap();
+                    if (3..=5).contains(&command) {
+                        let addr = a.address((command - 3) as usize);
+                        if let Err(e) = copy(w, &addr) {
+                            a.notice(&e);
+                            return true;
+                        }
+                        a.notice("地址已复制");
+                        return false;
+                    }
                     if let Err(e) = a.command(w, command as i32) {
                         a.notice(&e);
                         return true;
@@ -854,7 +799,7 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             STATE.with(|s| s.borrow_mut().as_mut().unwrap().tick(w));
             0
         }
-        WM_COMMAND if wp >> 16 == 0 && (wp <= 7 || (20..=24).contains(&wp)) && lp != 0 => {
+        WM_COMMAND if wp >> 16 == 0 && (wp <= 7 || (20..=25).contains(&wp)) && lp != 0 => {
             STATE.with(|s| {
                 let mut a = s.borrow_mut();
                 let a = a.as_mut().unwrap();
@@ -899,9 +844,13 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 pub fn run() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let mut frame: RECT = zeroed();
+        AdjustWindowRect(&mut frame, style, 0);
         DPI = (GetDpiForSystem() as i32)
-            .min(((GetSystemMetrics(SM_CYSCREEN) - 100) * 96 / H).max(72));
-        let title = wide("OpenAI 本地网关  ·  控制面板");
+            .min((600 - frame.right + frame.left) * 96 / W)
+            .min((300 - frame.bottom + frame.top) * 96 / H);
+        let title = wide("OpenAI 本地网关");
         let data = match config::config() {
             Ok(data) => data,
             Err(e) => {
@@ -932,6 +881,7 @@ pub fn run() {
                 editing: false,
                 logs: false,
                 page: 0,
+                mode: 0,
                 feedback: String::new(),
                 until: Instant::now(),
                 legacy: false,
@@ -950,7 +900,7 @@ pub fn run() {
             ..zeroed()
         };
         RegisterClassW(&wc);
-        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+
         let mut r = rect(0, 0, W, H);
         AdjustWindowRect(&mut r, style, 0);
         let (width, height) = (r.right - r.left, r.bottom - r.top);

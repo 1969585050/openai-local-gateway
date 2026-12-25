@@ -163,7 +163,7 @@ mod tests {
         assert_eq!(p.avg, "2.00 s");
         assert_eq!(p.speed, "25.0");
         assert_eq!(p.first, "200 ms");
-        assert_eq!(p.samples.len(), 2)
+        assert_eq!(p.series, [vec![2000.], vec![200.], vec![25.]])
     }
     #[test]
     fn bounded_private_log() {
