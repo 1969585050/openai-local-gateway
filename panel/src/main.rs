@@ -1,0 +1,644 @@
+#![windows_subsystem = "windows"]
+mod gateway;
+use gateway::{port, Status};
+use serde_json::Value;
+use std::{
+    cell::RefCell,
+    mem::zeroed,
+    ptr::null_mut as nil,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*},
+    UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+const W: i32 = 632;
+const H: i32 = 498;
+const NAVY: u32 = 0x192a43;
+const BLUE: u32 = 0x215fca;
+const TEXT: u32 = 0x192941;
+const DIM: u32 = 0x596d85;
+const LINE: u32 = 0xe0e7f1;
+const BG: u32 = 0xf3f6fa;
+const WHITE: u32 = 0xffffff;
+const PATHS: [&str; 3] = ["/v1", "/convert/v1", "/direct/v1"];
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn color(v: u32) -> u32 {
+    v.swap_bytes() >> 8
+}
+fn scale(x: i32) -> i32 {
+    unsafe { (x * DPI + 48) / 96 }
+}
+static mut DPI: i32 = 96;
+fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT {
+        left: scale(x),
+        top: scale(y),
+        right: scale(x + w),
+        bottom: scale(y + h),
+    }
+}
+unsafe fn font(sz: i32, bold: bool, mono: bool) -> HFONT {
+    CreateFontW(
+        -scale(sz),
+        0,
+        0,
+        0,
+        if bold { 700 } else { 400 },
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        wide(if mono {
+            "Consolas"
+        } else {
+            "Microsoft YaHei UI"
+        })
+        .as_ptr(),
+    )
+}
+struct Canvas(HDC);
+impl Canvas {
+    unsafe fn block(&self, r: RECT, bg: u32, radius: i32) {
+        let brush = CreateSolidBrush(color(bg));
+        let old = SelectObject(self.0, brush);
+        let pen = SelectObject(self.0, GetStockObject(NULL_PEN));
+        RoundRect(
+            self.0,
+            r.left,
+            r.top,
+            r.right + 1,
+            r.bottom + 1,
+            scale(radius) * 2,
+            scale(radius) * 2,
+        );
+        SelectObject(self.0, pen);
+        SelectObject(self.0, old);
+        DeleteObject(brush);
+    }
+    unsafe fn text(
+        &self,
+        mut r: RECT,
+        s: &str,
+        sz: i32,
+        c: u32,
+        bold: bool,
+        mono: bool,
+        center: bool,
+    ) {
+        let f = font(sz, bold, mono);
+        let old = SelectObject(self.0, f);
+        SetBkMode(self.0, TRANSPARENT as i32);
+        SetTextColor(self.0, color(c));
+        DrawTextW(
+            self.0,
+            wide(s).as_ptr(),
+            -1,
+            &mut r,
+            DT_VCENTER
+                | DT_SINGLELINE
+                | DT_NOPREFIX
+                | DT_END_ELLIPSIS
+                | if center { DT_CENTER } else { 0 },
+        );
+        SelectObject(self.0, old);
+        DeleteObject(f);
+    }
+    unsafe fn label(&self, x: i32, y: i32, w: i32, t: &str, sz: i32, c: u32, bold: bool) {
+        self.text(rect(x, y, w, 24), t, sz, c, bold, false, false)
+    }
+}
+struct App {
+    data: Value,
+    status: Status,
+    editing: bool,
+    feedback: String,
+    until: Instant,
+    pending: Option<(bool, Instant)>,
+    rx: Option<mpsc::Receiver<Status>>,
+    edit_font: HFONT,
+}
+thread_local! {static STATE: RefCell<Option<App>>=const{RefCell::new(None)};}
+impl App {
+    fn address(&self, i: usize) -> String {
+        format!("http://127.0.0.1:{}{}", port(&self.data), PATHS[i])
+    }
+    fn online(&self) -> bool {
+        matches!(self.status, Status::Online(_))
+    }
+    fn notice(&mut self, msg: &str) {
+        self.feedback = msg.into();
+        self.until = Instant::now() + Duration::from_secs(4);
+    }
+    fn action(&self) -> &'static str {
+        if let Some((start, _)) = self.pending {
+            return if start {
+                "启动中…"
+            } else {
+                "停止中…"
+            };
+        }
+        match self.status {
+            Status::Online(_) => "停止网关",
+            Status::Offline => "启动网关",
+            _ => "重新检测",
+        }
+    }
+    unsafe fn tick(&mut self, w: HWND) {
+        if let Some(r) = self.rx.as_ref() {
+            let Ok(s) = r.try_recv() else { return };
+            self.rx = None;
+            let changed = s != self.status;
+            self.status = s;
+            if let Some((start, deadline)) = self.pending {
+                if (start && self.online()) || (!start && self.status == Status::Offline) {
+                    self.pending = None;
+                } else if Instant::now() > deadline {
+                    self.pending = None;
+                    self.notice("操作超时，请检查端口和托盘状态");
+                }
+            }
+            if changed || self.pending.is_none() {
+                self.refresh(w)
+            }
+        }
+        if self.rx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.rx = Some(rx);
+            let p = port(&self.data);
+            std::thread::spawn(move || {
+                let _ = tx.send(gateway::probe(p));
+            });
+        }
+    }
+    unsafe fn refresh(&self, w: HWND) {
+        let b = GetDlgItem(w, 1);
+        if button_text(b) != self.action() {
+            SetWindowTextW(b, wide(self.action()).as_ptr());
+            InvalidateRect(b, nil(), 0);
+        }
+        InvalidateRect(w, nil(), 0);
+    }
+    unsafe fn switch(&mut self, w: HWND, edit: bool) {
+        self.editing = edit;
+        self.feedback.clear();
+        for id in 2..=9 {
+            ShowWindow(
+                GetDlgItem(w, id),
+                if (id >= 6) == edit { SW_SHOW } else { SW_HIDE },
+            );
+        }
+        if edit {
+            SetWindowTextW(
+                GetDlgItem(w, 8),
+                wide(&port(&self.data).to_string()).as_ptr(),
+            );
+            SetWindowTextW(GetDlgItem(w, 9), wide(&gateway::rules(&self.data)).as_ptr());
+        }
+        SetFocus(GetDlgItem(w, if edit { 8 } else { 2 }));
+        self.refresh(w);
+    }
+    unsafe fn command(&mut self, w: HWND, id: i32) -> Result<(), String> {
+        match id {
+            1 => {
+                if self.pending.is_some() {
+                    return Ok(());
+                }
+                if gateway::config()? != self.data {
+                    return Err("配置已变更，请重新打开面板".into());
+                }
+                if self.status == Status::Unavailable || self.status == Status::Checking {
+                    self.notice("请检查端口是否被其他程序占用");
+                    return Ok(());
+                }
+                let start = !self.online();
+                if let Status::Online(v) = &self.status {
+                    if v["active"].as_u64().unwrap_or(0) > 0 {
+                        return Err("当前有请求正在处理，完成后再停止".into());
+                    }
+                }
+                gateway::control(start)?;
+                self.pending = Some((start, Instant::now() + Duration::from_secs(9)));
+                self.feedback.clear();
+            }
+            2 => self.switch(w, true),
+            3..=5 => {
+                let addr = self.address((id - 3) as usize);
+                copy(w, &addr)?;
+                self.notice(&format!("已复制  {addr}"));
+            }
+            6 => self.switch(w, false),
+            7 => {
+                let next = gateway::edit(
+                    &self.data,
+                    &button_text(GetDlgItem(w, 8)),
+                    &button_text(GetDlgItem(w, 9)),
+                )?;
+                if self.pending.is_some() || gateway::probe(port(&self.data)) != Status::Offline {
+                    return Err("请先停止网关，再保存配置".into());
+                }
+                if port(&next) != port(&self.data) && gateway::probe(port(&next)) != Status::Offline
+                {
+                    return Err("新端口已被占用，请换一个端口".into());
+                }
+                gateway::save(&self.data, &next)?;
+                self.data = next;
+                self.rx = None;
+                self.status = Status::Checking;
+                self.switch(w, false);
+                self.notice("配置已保存，启动网关后生效");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    unsafe fn draw(&self, c: &Canvas) {
+        c.block(rect(0, 0, W, H), BG, 0);
+        c.block(rect(0, 0, W, 98), NAVY, 0);
+        c.block(rect(24, 24, 48, 48), 0x2b4564, 13);
+        for (x, h) in [(36, 12), (46, 25), (56, 18)] {
+            c.block(rect(x, 48 - h / 2, 5, h), 0x71e4c3, 3)
+        }
+        c.label(87, 19, 295, "OpenAI 本地网关", 21, WHITE, true);
+        let (state, accent) = match self.status {
+            Status::Checking => ("正在连接", 0x9cbbe5),
+            Status::Online(_) => ("运行中", 0x77e7c0),
+            Status::Offline => ("已停止", 0xb5c4dc),
+            Status::Unavailable => ("端口异常", 0xffba72),
+        };
+        c.block(rect(89, 59, 8, 8), accent, 4);
+        c.label(105, 51, 69, state, 13, accent, true);
+        c.text(
+            rect(174, 51, 190, 24),
+            &format!("127.0.0.1:{}", port(&self.data)),
+            14,
+            0xd2dded,
+            false,
+            true,
+            false,
+        );
+        if self.editing {
+            c.label(26, 116, 400, "网关设置", 18, TEXT, true);
+            c.label(26, 153, 120, "监听端口", 14, TEXT, true);
+            c.label(285, 153, 320, "仅限本机  ·  1024 – 65535", 13, DIM, false);
+            c.label(26, 202, 120, "转换模型", 14, TEXT, true);
+            c.label(
+                26,
+                352,
+                585,
+                "每行一个模型，末尾可用 * 匹配前缀。其他模型直接转发。",
+                13,
+                DIM,
+                false,
+            );
+            c.label(
+                26,
+                380,
+                575,
+                "保存前请先停止网关。更换端口后，客户端地址也需要更新。",
+                13,
+                DIM,
+                false,
+            );
+        } else {
+            c.block(rect(22, 116, 588, 90), WHITE, 12);
+            for (i, (name, key)) in [
+                ("处理中", "active"),
+                ("协议转换", "converted"),
+                ("直接转发", "forwarded"),
+                ("工具调用", "toolCalls"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let x = 22 + i as i32 * 147;
+                if i != 0 {
+                    c.block(rect(x, 135, 1, 52), LINE, 0)
+                }
+                let number = if let Status::Online(v) = &self.status {
+                    v[*key].to_string()
+                } else {
+                    "—".into()
+                };
+                c.label(x + 21, 129, 119, name, 13, DIM, false);
+                c.text(
+                    rect(x + 20, 154, 122, 40),
+                    &number,
+                    26,
+                    if i == 1 { BLUE } else { TEXT },
+                    true,
+                    false,
+                    false,
+                );
+            }
+            c.label(25, 221, 136, "接入地址", 17, TEXT, true);
+            c.label(398, 221, 218, "客户端选择 OpenAI 兼容接口", 13, DIM, false);
+            c.block(rect(22, 257, 588, 174), WHITE, 12);
+            for (i, name) in ["自动转换", "强制转换", "直接转发"].iter().enumerate() {
+                let y = 257 + i as i32 * 58;
+                if i > 0 {
+                    c.block(rect(40, y, 553, 1), LINE, 0)
+                }
+                c.label(42, y + 17, 95, name, 14, TEXT, true);
+                c.text(
+                    rect(143, y + 17, 363, 24),
+                    &self.address(i),
+                    15,
+                    0x3d5270,
+                    false,
+                    true,
+                    false,
+                );
+            }
+        }
+        let (hint, ink) = if Instant::now() < self.until && !self.feedback.is_empty() {
+            (self.feedback.clone(), BLUE)
+        } else if self.editing {
+            ("保留已配置的浏览器来源".into(), DIM)
+        } else {
+            match &self.status {
+                Status::Online(v) => {
+                    let status = v["lastStatus"].as_u64().unwrap_or(0);
+                    (
+                        if status == 0 {
+                            "等待首次请求".into()
+                        } else {
+                            format!("最近一次上游响应   HTTP {status}")
+                        },
+                        if status >= 400 { 0xb43d30 } else { DIM },
+                    )
+                }
+                _ => ("启动后可查看本次运行统计".into(), DIM),
+            }
+        };
+        c.label(
+            26,
+            451,
+            if self.editing { 368 } else { 455 },
+            &hint,
+            13,
+            ink,
+            false,
+        );
+        if !self.editing {
+            c.label(467, 451, 160, "关闭面板不停止网关", 13, DIM, false);
+        }
+    }
+}
+
+unsafe fn button_text(w: HWND) -> String {
+    let mut s = vec![0u16; GetWindowTextLengthW(w) as usize + 1];
+    let n = GetWindowTextW(w, s.as_mut_ptr(), s.len() as i32);
+    String::from_utf16_lossy(&s[..n as usize])
+}
+unsafe fn copy(w: HWND, text: &str) -> Result<(), String> {
+    let data = wide(text);
+    let h = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
+    if h.is_null() {
+        return Err("无法分配剪贴板内存".into());
+    }
+    let p = GlobalLock(h) as *mut u16;
+    if p.is_null() {
+        GlobalFree(h);
+        return Err("复制失败".into());
+    }
+    p.copy_from_nonoverlapping(data.as_ptr(), data.len());
+    GlobalUnlock(h);
+    if OpenClipboard(w) == 0 {
+        GlobalFree(h);
+        return Err("剪贴板被占用，请重试".into());
+    }
+    let ok = EmptyClipboard() != 0 && !SetClipboardData(13, h).is_null();
+    CloseClipboard();
+    if !ok {
+        GlobalFree(h);
+        return Err("复制失败".into());
+    }
+    Ok(())
+}
+unsafe fn add_controls(w: HWND) {
+    for (id, t, x, y, width, height) in [
+        (1, "重新检测", 498, 30, 108, 38),
+        (2, "设置", 405, 30, 80, 38),
+        (3, "复制", 520, 270, 70, 32),
+        (4, "复制", 520, 328, 70, 32),
+        (5, "复制", 520, 386, 70, 32),
+        (6, "取消", 403, 443, 85, 36),
+        (7, "保存配置", 498, 443, 109, 36),
+        (8, "", 143, 149, 129, 33),
+        (9, "", 143, 201, 463, 140),
+    ] {
+        let edit = id >= 8;
+        let style = if edit {
+            if id == 9 {
+                WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32
+            } else {
+                ES_AUTOHSCROLL as u32
+            }
+        } else {
+            BS_OWNERDRAW as u32
+        };
+        let child = CreateWindowExW(
+            if edit { WS_EX_CLIENTEDGE } else { 0 },
+            wide(if edit { "EDIT" } else { "BUTTON" }).as_ptr(),
+            wide(t).as_ptr(),
+            WS_TABSTOP | WS_CHILD | style | if id <= 5 { WS_VISIBLE } else { 0 },
+            scale(x),
+            scale(y),
+            scale(width),
+            scale(height),
+            w,
+            id as HMENU,
+            nil(),
+            nil(),
+        );
+        if edit {
+            STATE.with(|s| {
+                let f = s.borrow().as_ref().unwrap().edit_font;
+                SendMessageW(child, WM_SETFONT, f as usize, 0);
+            });
+        }
+    }
+}
+unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
+    let c = Canvas(d.hDC);
+    let id = d.CtlID;
+    let t = button_text(d.hwndItem);
+    let (bg, fg) = match id {
+        1 if t == "停止网关" => (0xffe6e2, 0x992e26),
+        1 => (0x7ce7c5, NAVY),
+        2 => (0x304b6b, WHITE),
+        7 => (BLUE, WHITE),
+        _ => (0xeaf2ff, BLUE),
+    };
+    c.block(
+        d.rcItem,
+        match id {
+            1 | 2 => NAVY,
+            3..=5 => WHITE,
+            _ => BG,
+        },
+        0,
+    );
+    let pressed = d.itemState & ODS_SELECTED != 0;
+    c.block(d.rcItem, if pressed { 0x4470b2 } else { bg }, 7);
+    c.text(
+        d.rcItem,
+        &t,
+        14,
+        if pressed { WHITE } else { fg },
+        true,
+        false,
+        true,
+    );
+    if d.itemState & ODS_FOCUS != 0 && d.itemState & ODS_NOFOCUSRECT == 0 {
+        let mut r = d.rcItem;
+        InflateRect(&mut r, -3, -3);
+        DrawFocusRect(d.hDC, &r);
+    }
+}
+unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            add_controls(w);
+            SetTimer(w, 1, 850, None);
+            STATE.with(|s| s.borrow_mut().as_mut().unwrap().tick(w));
+            SetTimer(w, 2, 120, None);
+            0
+        }
+        WM_TIMER => {
+            if wp == 2 {
+                KillTimer(w, 2);
+            }
+            STATE.with(|s| s.borrow_mut().as_mut().unwrap().tick(w));
+            0
+        }
+        WM_COMMAND if wp >> 16 == 0 && wp <= 7 && lp != 0 => {
+            STATE.with(|s| {
+                let mut a = s.borrow_mut();
+                let a = a.as_mut().unwrap();
+                if let Err(e) = a.command(w, wp as i32) {
+                    a.notice(&e)
+                }
+                a.refresh(w);
+            });
+            0
+        }
+        WM_DRAWITEM => {
+            draw_button(&*(lp as *const DRAWITEMSTRUCT));
+            1
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let dc = BeginPaint(w, &mut ps);
+            let mem = CreateCompatibleDC(dc);
+            let bitmap = CreateCompatibleBitmap(dc, scale(W), scale(H));
+            let prev = SelectObject(mem, bitmap);
+            STATE.with(|s| {
+                if let Ok(a) = s.try_borrow() {
+                    a.as_ref().unwrap().draw(&Canvas(mem))
+                }
+            });
+            BitBlt(dc, 0, 0, scale(W), scale(H), mem, 0, 0, SRCCOPY);
+            SelectObject(mem, prev);
+            DeleteObject(bitmap);
+            DeleteDC(mem);
+            EndPaint(w, &ps);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(w, msg, wp, lp),
+    }
+}
+fn main() {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        DPI = GetDpiForSystem() as i32;
+        let title = wide("OpenAI 本地网关  ·  控制面板");
+        let data = match gateway::config() {
+            Ok(data) => data,
+            Err(e) => {
+                MessageBoxW(
+                    nil(),
+                    wide(&format!("未能读取网关配置，请将面板放在网关目录中。\n{e}")).as_ptr(),
+                    title.as_ptr(),
+                    MB_ICONERROR,
+                );
+                return;
+            }
+        };
+        let class = wide(&format!("OpenAIGatewayPanel_{}", port(&data)));
+        let old = FindWindowW(class.as_ptr(), nil());
+        if !old.is_null() {
+            ShowWindow(old, SW_RESTORE);
+            SetForegroundWindow(old);
+            return;
+        }
+        let edit_font = font(15, false, true);
+        STATE.with(|s| {
+            *s.borrow_mut() = Some(App {
+                data,
+                status: Status::Checking,
+                editing: false,
+                feedback: String::new(),
+                until: Instant::now(),
+                pending: None,
+                rx: None,
+                edit_font,
+            })
+        });
+        let inst = GetModuleHandleW(nil());
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: inst,
+            hCursor: LoadCursorW(nil(), IDC_ARROW),
+            hIcon: LoadIconW(nil(), IDI_APPLICATION),
+            lpszClassName: class.as_ptr(),
+            ..zeroed()
+        };
+        RegisterClassW(&wc);
+        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let mut r = rect(0, 0, W, H);
+        AdjustWindowRect(&mut r, style, 0);
+        let (width, height) = (r.right - r.left, r.bottom - r.top);
+        let w = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            style,
+            (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
+            ((GetSystemMetrics(SM_CYSCREEN) - height) / 2).max(0),
+            width,
+            height,
+            nil(),
+            nil(),
+            inst,
+            nil(),
+        );
+        if w.is_null() {
+            return;
+        }
+        ShowWindow(w, SW_SHOW);
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, nil(), 0, 0) > 0 {
+            if IsDialogMessageW(w, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        DeleteObject(edit_font);
+    }
+}
