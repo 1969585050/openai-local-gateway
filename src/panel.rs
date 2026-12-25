@@ -1,4 +1,5 @@
 mod glass;
+mod transparency;
 use crate::journal::LOG;
 use crate::legacy;
 use crate::{config, server::Service, tray};
@@ -249,6 +250,15 @@ impl App {
     unsafe fn refresh(&self, w: HWND) {
         let b = GetDlgItem(w, 1);
         EnableWindow(b, (self.pending.is_none()) as i32);
+        if self.editing {
+            let locked = self.service.is_some() || self.pending.is_some();
+            for id in [8, 9] {
+                let field = GetDlgItem(w, id);
+                if (GetWindowLongW(field, GWL_STYLE) & ES_READONLY != 0) != locked {
+                    SendMessageW(field, EM_SETREADONLY, locked as usize, 0);
+                }
+            }
+        }
         if button_text(b) != self.action() {
             SetWindowTextW(b, wide(self.action()).as_ptr());
             InvalidateRect(b, nil(), 0);
@@ -265,6 +275,10 @@ impl App {
         SetWindowTextW(GetDlgItem(w, 20), wide("请求日志").as_ptr());
         self.editing = edit;
         self.feedback.clear();
+        transparency::set(w, config::transparency(&self.data));
+        for id in [26, transparency::SLIDER] {
+            ShowWindow(GetDlgItem(w, id), if edit { SW_SHOW } else { SW_HIDE });
+        }
         for id in 2..=9 {
             ShowWindow(
                 GetDlgItem(w, id),
@@ -278,8 +292,8 @@ impl App {
             );
             SetWindowTextW(GetDlgItem(w, 9), wide(&config::rules(&self.data)).as_ptr());
         }
-        SetFocus(GetDlgItem(w, if edit { 8 } else { 2 }));
         self.refresh(w);
+        SetFocus(GetDlgItem(w, if edit { transparency::SLIDER } else { 2 }));
     }
     unsafe fn command(&mut self, w: HWND, id: i32) -> Result<(), String> {
         match id {
@@ -363,19 +377,26 @@ impl App {
                 copy(w, &self.address(self.mode))?;
                 self.notice("地址已复制");
             }
+            26 if self.editing => transparency::set(w, config::DEFAULT_TRANSPARENCY),
             6 => self.switch(w, false),
             7 => {
-                let next = config::edit(
-                    &self.data,
-                    &button_text(GetDlgItem(w, 8)),
-                    &button_text(GetDlgItem(w, 9)),
-                )?;
+                let port_text = button_text(GetDlgItem(w, 8));
+                let models = button_text(GetDlgItem(w, 9));
                 if self.pending.is_some() {
                     return Err("切换中，请稍后保存".into());
                 }
-                if self.service.is_some() {
-                    return Err("请先停止网关，再保存配置".into());
-                }
+                // 单独调整外观时保留原配置，不重写端口或规范化已有模型规则。
+                let mut next = if port_text == port(&self.data).to_string()
+                    && models == config::rules(&self.data)
+                {
+                    self.data.clone()
+                } else {
+                    if self.service.is_some() {
+                        return Err("修改端口或模型前请先停止网关".into());
+                    }
+                    config::edit(&self.data, &port_text, &models)?
+                };
+                next["transparency"] = transparency::position(w).into();
                 if port(&next) != port(&self.data) && !config::free(port(&next)) {
                     return Err("新端口已被占用，请换一个端口".into());
                 }
@@ -384,13 +405,13 @@ impl App {
                 self.tick(w);
 
                 self.switch(w, false);
-                self.notice("配置已保存，启动网关后生效");
+                self.notice("设置已保存");
             }
             _ => {}
         }
         Ok(())
     }
-    unsafe fn draw(&self, c: &Canvas) {
+    unsafe fn draw(&self, w: HWND, c: &Canvas) {
         glass::draw(
             c.0,
             if self.logs {
@@ -480,28 +501,43 @@ impl App {
             return;
         }
         if self.editing {
-            c.label(16, 47, 70, "监听端口", 13, TEXT, true);
+            c.label(16, 45, 70, "监听端口", 13, TEXT, true);
             c.label(
                 198,
-                47,
+                45,
                 283,
-                "1024 – 65535   ·   停止网关后保存",
+                if self.online() {
+                    "停止网关后可修改端口和模型"
+                } else {
+                    "可用端口 1024 – 65535"
+                },
                 13,
                 DIM,
                 false,
             );
-            c.label(16, 78, 70, "转换模型", 13, TEXT, true);
-            c.label(
-                88,
-                123,
-                390,
-                "每行一个模型，末尾可用 * 匹配前缀",
-                12,
-                DIM,
-                false,
+            c.label(16, 75, 70, "转换模型", 13, TEXT, true);
+            c.label(16, 119, 70, "透明度", 13, TEXT, true);
+            c.text(
+                rect(365, 119, 54, 24),
+                &format!("{}%", transparency::position(w)),
+                14,
+                BLUE,
+                true,
+                true,
+                true,
             );
             if feedback {
                 c.label(16, 156, 320, &self.feedback, 13, BLUE, false)
+            } else {
+                c.label(
+                    16,
+                    156,
+                    320,
+                    "模型每行一个，末尾可用 * 匹配前缀",
+                    12,
+                    DIM,
+                    false,
+                );
             }
             return;
         }
@@ -584,8 +620,9 @@ unsafe fn add_controls(w: HWND) {
         (25, "复制", 425, 153, 60, 25),
         (6, "取消", 345, 154, 66, 27),
         (7, "保存", 419, 154, 73, 27),
-        (8, "", 88, 46, 98, 26),
-        (9, "", 88, 78, 395, 45),
+        (8, "", 88, 45, 98, 24),
+        (9, "", 88, 74, 395, 41),
+        (26, "默认", 424, 119, 59, 24),
     ] {
         let edit = matches!(id, 8 | 9);
         let style = if edit {
@@ -626,6 +663,7 @@ unsafe fn add_controls(w: HWND) {
             });
         }
     }
+    transparency::create(w);
 }
 unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
     let c = Canvas(d.hDC);
@@ -772,7 +810,18 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             STATE.with(|s| s.borrow_mut().as_mut().unwrap().tick(w));
             0
         }
-        WM_COMMAND if wp >> 16 == 0 && (wp <= 7 || (20..=25).contains(&wp)) && lp != 0 => {
+        WM_HSCROLL if lp != 0 && lp as HWND == GetDlgItem(w, transparency::SLIDER) => {
+            transparency::preview(w);
+            0
+        }
+        WM_NOTIFY
+            if wp == transparency::SLIDER as usize
+                && lp != 0
+                && (*(lp as *const NMHDR)).code == NM_CUSTOMDRAW =>
+        {
+            transparency::draw(&*(lp as *const NMCUSTOMDRAW))
+        }
+        WM_COMMAND if wp >> 16 == 0 && (wp <= 7 || (20..=26).contains(&wp)) && lp != 0 => {
             STATE.with(|s| {
                 let mut a = s.borrow_mut();
                 let a = a.as_mut().unwrap();
@@ -783,7 +832,7 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             });
             0
         }
-        WM_CTLCOLOREDIT => {
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let dc = wp as HDC;
             SetBkColor(dc, color(0x16191d));
             SetTextColor(dc, color(TEXT));
@@ -803,7 +852,7 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let prev = SelectObject(mem, bitmap);
             STATE.with(|s| {
                 if let Ok(a) = s.try_borrow() {
-                    a.as_ref().unwrap().draw(&Canvas(mem))
+                    a.as_ref().unwrap().draw(w, &Canvas(mem))
                 }
             });
             BitBlt(dc, 0, 0, scale(W), scale(H), mem, 0, 0, SRCCOPY);
@@ -853,6 +902,7 @@ pub fn run() {
             SetForegroundWindow(old);
             return;
         }
+        let initial_transparency = config::transparency(&data);
         let edit_font = font(15, false, true);
         STATE.with(|s| {
             *s.borrow_mut() = Some(App {
@@ -915,7 +965,7 @@ pub fn run() {
         ] {
             DwmSetWindowAttribute(w, key as u32, (&value as *const u32).cast(), 4);
         }
-        SetLayeredWindowAttributes(w, 0, 226, LWA_ALPHA);
+        transparency::set(w, initial_transparency);
         ShowWindow(w, SW_SHOW);
         let restart = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         let mut msg: MSG = zeroed();

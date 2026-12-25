@@ -28,6 +28,9 @@ fn background(x: i32, y: i32, page: u8) -> u32 {
         0.84,
     )
 }
+pub(super) fn slider_background() -> u32 {
+    background(88, 119, 2)
+}
 static PAGES: [OnceLock<Vec<u32>>; 3] = [const { OnceLock::new() }; 3];
 fn page_pixels(page: usize) -> &'static [u32] {
     PAGES[page].get_or_init(|| {
@@ -71,7 +74,7 @@ pub(super) unsafe fn button(d: &DRAWITEMSTRUCT, tint: u32, amount: f64) {
     let mut xy = POINT { x: 0, y: 0 };
     MapWindowPoints(d.hwndItem, GetParent(d.hwndItem), &mut xy, 1);
     let page = match d.CtlID {
-        6 | 7 => 2,
+        6 | 7 | 26 => 2,
         21..=24 => 1,
         _ => 0,
     };

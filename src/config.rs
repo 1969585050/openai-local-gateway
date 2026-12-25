@@ -44,6 +44,16 @@ fn parse(text: &str) -> Result<Value, String> {
 pub fn port(v: &Value) -> u16 {
     v["port"].as_u64().unwrap_or(18341) as u16
 }
+pub const DEFAULT_TRANSPARENCY: u8 = 11;
+pub const MAX_TRANSPARENCY: u8 = 70;
+
+// 兼容旧配置。外观字段无效时保留可见的面板，不影响网关启动。
+pub fn transparency(v: &Value) -> u8 {
+    v["transparency"]
+        .as_u64()
+        .filter(|&n| n <= MAX_TRANSPARENCY as u64)
+        .map_or(DEFAULT_TRANSPARENCY, |n| n as u8)
+}
 pub fn rules(v: &Value) -> String {
     v["convertModels"]
         .as_array()
@@ -108,6 +118,23 @@ pub fn free(p: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn panel_transparency() {
+        let defaults = parse(include_str!("../gateway.default.json")).unwrap();
+        assert_eq!(defaults["transparency"], DEFAULT_TRANSPARENCY);
+        for value in [
+            json!({}),
+            json!({"transparency": -1}),
+            json!({"transparency": 100}),
+            json!({"transparency": "25"}),
+        ] {
+            assert_eq!(transparency(&value), DEFAULT_TRANSPARENCY);
+        }
+        for n in [0, 30, MAX_TRANSPARENCY] {
+            let old = json!({"transparency": n});
+            assert_eq!(transparency(&edit(&old, "19222", "test").unwrap()), n);
+        }
+    }
     #[test]
     fn settings() {
         let old =
