@@ -1,5 +1,7 @@
-/GatewayTray.exe
-/网关面板.exe
-/panel/target/
-/*.lnk
-/*.zip
+/target/
+/dist/
+/.idea/
+/gateway.json
+/.gateway-*.tmp
+/*.exe
+/*.pdb

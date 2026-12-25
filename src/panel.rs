@@ -1,12 +1,10 @@
-#![windows_subsystem = "windows"]
-mod gateway;
-use gateway::{port, Status};
+use crate::{config, server::Service, tray};
+use config::{port, Status};
 use serde_json::Value;
 use std::{
     cell::RefCell,
     mem::zeroed,
     ptr::null_mut as nil,
-    sync::mpsc,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -123,8 +121,7 @@ struct App {
     editing: bool,
     feedback: String,
     until: Instant,
-    pending: Option<(bool, Instant)>,
-    rx: Option<mpsc::Receiver<Status>>,
+    service: Option<Service>,
     edit_font: HFONT,
 }
 thread_local! {static STATE: RefCell<Option<App>>=const{RefCell::new(None)};}
@@ -140,45 +137,23 @@ impl App {
         self.until = Instant::now() + Duration::from_secs(4);
     }
     fn action(&self) -> &'static str {
-        if let Some((start, _)) = self.pending {
-            return if start {
-                "启动中…"
-            } else {
-                "停止中…"
-            };
-        }
-        match self.status {
-            Status::Online(_) => "停止网关",
-            Status::Offline => "启动网关",
-            _ => "重新检测",
+        if self.online() {
+            "停止网关"
+        } else {
+            "启动网关"
         }
     }
     unsafe fn tick(&mut self, w: HWND) {
-        if let Some(r) = self.rx.as_ref() {
-            let Ok(s) = r.try_recv() else { return };
-            self.rx = None;
-            let changed = s != self.status;
-            self.status = s;
-            if let Some((start, deadline)) = self.pending {
-                if (start && self.online()) || (!start && self.status == Status::Offline) {
-                    self.pending = None;
-                } else if Instant::now() > deadline {
-                    self.pending = None;
-                    self.notice("操作超时，请检查端口和托盘状态");
-                }
-            }
-            if changed || self.pending.is_none() {
-                self.refresh(w)
-            }
+        if self.service.as_ref().is_some_and(Service::finished) {
+            self.service = None;
+            self.notice("网关已意外停止");
+            ShowWindow(w, SW_RESTORE);
         }
-        if self.rx.is_none() {
-            let (tx, rx) = mpsc::channel();
-            self.rx = Some(rx);
-            let p = port(&self.data);
-            std::thread::spawn(move || {
-                let _ = tx.send(gateway::probe(p));
-            });
-        }
+        self.status = self
+            .service
+            .as_ref()
+            .map_or(Status::Offline, |svc| Status::Online(svc.stats.health()));
+        self.refresh(w);
     }
     unsafe fn refresh(&self, w: HWND) {
         let b = GetDlgItem(w, 1);
@@ -202,7 +177,7 @@ impl App {
                 GetDlgItem(w, 8),
                 wide(&port(&self.data).to_string()).as_ptr(),
             );
-            SetWindowTextW(GetDlgItem(w, 9), wide(&gateway::rules(&self.data)).as_ptr());
+            SetWindowTextW(GetDlgItem(w, 9), wide(&config::rules(&self.data)).as_ptr());
         }
         SetFocus(GetDlgItem(w, if edit { 8 } else { 2 }));
         self.refresh(w);
@@ -210,25 +185,19 @@ impl App {
     unsafe fn command(&mut self, w: HWND, id: i32) -> Result<(), String> {
         match id {
             1 => {
-                if self.pending.is_some() {
-                    return Ok(());
-                }
-                if gateway::config()? != self.data {
-                    return Err("配置已变更，请重新打开面板".into());
-                }
-                if self.status == Status::Unavailable || self.status == Status::Checking {
-                    self.notice("请检查端口是否被其他程序占用");
-                    return Ok(());
-                }
-                let start = !self.online();
-                if let Status::Online(v) = &self.status {
-                    if v["active"].as_u64().unwrap_or(0) > 0 {
+                if let Some(service) = &self.service {
+                    if service.stats.health()["active"] != 0 {
                         return Err("当前有请求正在处理，完成后再停止".into());
                     }
+                    self.service = None;
+                } else {
+                    if config::config()? != self.data {
+                        return Err("配置已变更，请重新打开面板".into());
+                    }
+                    self.service = Some(Service::start(self.data.clone())?);
                 }
-                gateway::control(start)?;
-                self.pending = Some((start, Instant::now() + Duration::from_secs(9)));
                 self.feedback.clear();
+                self.tick(w);
             }
             2 => self.switch(w, true),
             3..=5 => {
@@ -238,22 +207,20 @@ impl App {
             }
             6 => self.switch(w, false),
             7 => {
-                let next = gateway::edit(
+                let next = config::edit(
                     &self.data,
                     &button_text(GetDlgItem(w, 8)),
                     &button_text(GetDlgItem(w, 9)),
                 )?;
-                if self.pending.is_some() || gateway::probe(port(&self.data)) != Status::Offline {
+                if self.service.is_some() {
                     return Err("请先停止网关，再保存配置".into());
                 }
-                if port(&next) != port(&self.data) && gateway::probe(port(&next)) != Status::Offline
-                {
+                if port(&next) != port(&self.data) && !config::free(port(&next)) {
                     return Err("新端口已被占用，请换一个端口".into());
                 }
-                gateway::save(&self.data, &next)?;
+                config::save(&self.data, &next)?;
                 self.data = next;
-                self.rx = None;
-                self.status = Status::Checking;
+
                 self.switch(w, false);
                 self.notice("配置已保存，启动网关后生效");
             }
@@ -270,10 +237,8 @@ impl App {
         }
         c.label(87, 19, 295, "OpenAI 本地网关", 21, WHITE, true);
         let (state, accent) = match self.status {
-            Status::Checking => ("正在连接", 0x9cbbe5),
             Status::Online(_) => ("运行中", 0x77e7c0),
             Status::Offline => ("已停止", 0xb5c4dc),
-            Status::Unavailable => ("端口异常", 0xffba72),
         };
         c.block(rect(89, 59, 8, 8), accent, 4);
         c.label(105, 51, 69, state, 13, accent, true);
@@ -508,7 +473,87 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
 }
 unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_CLOSE => {
+            let running = STATE.with(|s| s.borrow().as_ref().unwrap().online());
+            if running {
+                if tray::add(w) {
+                    ShowWindow(w, SW_HIDE);
+                } else {
+                    ShowWindow(w, SW_MINIMIZE);
+                }
+            } else {
+                DestroyWindow(w);
+            }
+            0
+        }
+        tray::MESSAGE => {
+            let command = match lp as u32 {
+                WM_LBUTTONDBLCLK => 10,
+                WM_RBUTTONUP => {
+                    tray::menu(w, STATE.with(|s| s.borrow().as_ref().unwrap().online()))
+                }
+                _ => 0,
+            };
+            if command == 0 {
+                return 0;
+            }
+            if command == 12 {
+                let result = copy(w, include_str!("../THIRD-PARTY.txt"));
+                ShowWindow(w, SW_RESTORE);
+                STATE.with(|s| {
+                    let mut state = s.borrow_mut();
+                    let a = state.as_mut().unwrap();
+                    a.notice(result.err().as_deref().unwrap_or("已复制第三方许可声明"));
+                    a.refresh(w);
+                });
+                return 0;
+            }
+            if command == 11 {
+                if STATE.with(|s| {
+                    s.borrow()
+                        .as_ref()
+                        .unwrap()
+                        .service
+                        .as_ref()
+                        .is_some_and(|svc| svc.stats.health()["active"] != 0)
+                }) {
+                    if MessageBoxW(
+                        w,
+                        wide("仍有请求正在处理，退出将中断请求。确定退出？").as_ptr(),
+                        wide("OpenAI 本地网关").as_ptr(),
+                        MB_YESNO | MB_ICONWARNING,
+                    ) != IDYES
+                    {
+                        return 0;
+                    }
+                }
+                DestroyWindow(w);
+                return 0;
+            }
+            if command == 10 || command == 2 {
+                ShowWindow(w, SW_RESTORE);
+                SetForegroundWindow(w);
+            }
+            if command != 10 {
+                let show = STATE.with(|s| {
+                    let mut a = s.borrow_mut();
+                    let a = a.as_mut().unwrap();
+                    if let Err(e) = a.command(w, command as i32) {
+                        a.notice(&e);
+                        return true;
+                    }
+                    a.refresh(w);
+                    command == 1 && !a.online()
+                });
+                if show {
+                    ShowWindow(w, SW_RESTORE);
+                    SetForegroundWindow(w);
+                }
+            }
+            0
+        }
         WM_CREATE => {
+            tray::add(w);
             add_controls(w);
             SetTimer(w, 1, 850, None);
             STATE.with(|s| s.borrow_mut().as_mut().unwrap().tick(w));
@@ -557,30 +602,34 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             0
         }
         WM_DESTROY => {
+            tray::remove(w);
             PostQuitMessage(0);
             0
         }
         _ => DefWindowProcW(w, msg, wp, lp),
     }
 }
-fn main() {
+pub fn run() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         DPI = GetDpiForSystem() as i32;
         let title = wide("OpenAI 本地网关  ·  控制面板");
-        let data = match gateway::config() {
+        let data = match config::config() {
             Ok(data) => data,
             Err(e) => {
                 MessageBoxW(
                     nil(),
-                    wide(&format!("未能读取网关配置，请将面板放在网关目录中。\n{e}")).as_ptr(),
+                    wide(&format!("未能读取 gateway.json。\n{e}")).as_ptr(),
                     title.as_ptr(),
                     MB_ICONERROR,
                 );
                 return;
             }
         };
-        let class = wide(&format!("OpenAIGatewayPanel_{}", port(&data)));
+        use std::hash::{Hash, Hasher};
+        let mut id = std::hash::DefaultHasher::new();
+        config::home().hash(&mut id);
+        let class = wide(&format!("RustGateway_{}", id.finish()));
         let old = FindWindowW(class.as_ptr(), nil());
         if !old.is_null() {
             ShowWindow(old, SW_RESTORE);
@@ -591,12 +640,11 @@ fn main() {
         STATE.with(|s| {
             *s.borrow_mut() = Some(App {
                 data,
-                status: Status::Checking,
+                status: Status::Offline,
                 editing: false,
                 feedback: String::new(),
                 until: Instant::now(),
-                pending: None,
-                rx: None,
+                service: None,
                 edit_font,
             })
         });
@@ -632,8 +680,12 @@ fn main() {
             return;
         }
         ShowWindow(w, SW_SHOW);
+        let restart = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, nil(), 0, 0) > 0 {
+            if msg.message == restart && !tray::add(w) {
+                ShowWindow(w, SW_RESTORE);
+            }
             if IsDialogMessageW(w, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);

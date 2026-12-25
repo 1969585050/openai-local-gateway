@@ -1,5 +1,0 @@
-{
-  "port": 18341,
-  "convertModels": ["gpt-6.3-astra", "gpt-6.3-astra-*"],
-  "allowedOrigins": []
-}

@@ -1,16 +1,18 @@
 # OpenAI 本地协议网关
 
-让使用 Chat Completions 的桌面客户端通过本机网关调用 OpenAI Responses API。Rust 控制面板可以查看运行状态、复制接入地址、启停网关和修改转换规则。
+Windows x64 · Rust · 单文件运行
 
-[下载 Windows x64 免安装包](https://github.com/1969585050/openai-local-gateway/releases/latest)
+通过本机网关，让使用 Chat Completions 的客户端调用 OpenAI Responses API。控制面板、托盘和转发服务运行在同一个进程。程序使用 Windows 系统的 TLS 和证书库。
 
 ## 快速开始
 
-1. 在 Windows 10/11 x64 上完整解压 ZIP，双击「网关面板.exe」，点击「启动网关」。
+1. 将 `openai-local-gateway.exe` 放到一个可写目录。直接双击，点击「启动网关」。
 2. 将客户端 Base URL 设置为 `http://127.0.0.1:18341/v1`，在客户端填写自己的 API Key 和模型名。
 3. 发送一条简短消息验证上游连接。面板显示运行中仅表示本地服务可用。
 
-关闭面板后网关继续在托盘运行。可从面板、托盘或「停止网关.exe」停止，所有客户端的在途请求都会中断。网关只监听本机，手动启动。程序未签名，请核对发布页的 SHA-256。此项目与 OpenAI 官方无隶属关系。
+运行中关闭面板会收起到系统托盘，双击托盘图标可恢复。右键可复制地址、修改设置、启停服务或退出。停止后关闭面板会退出程序。手动启动，不安装系统服务。
+
+升级旧版时先停止占用同一端口的旧网关，或给新网关选择其他端口。可以将旧版 gateway.json 复制到新 EXE 旁边。没有配置文件时使用内置默认值，保存设置才会创建文件。请勿将密钥放入配置文件。程序未签名，与 OpenAI 官方无隶属关系。
 
 ## 客户端设置
 
@@ -35,27 +37,28 @@
 
 转换支持文本、图片输入、流式输出、工具调用与结果、JSON 输出和令牌用量。仅支持单候选和 function 工具。旧式 functions、自定义 stop 序列等不兼容参数会返回 400，其他未映射的可选字段可能被忽略。遇到兼容性问题可试直接转发。转换时设置 store=false，Astra 默认低推理，省略采样参数。加密推理项按密钥、项目、模型与工具调用隔离，内存暂存约 15 分钟。网关不保存密钥或记录正文。请求内容会发往 OpenAI，费用由相应 API 账户承担。
 
-## 从源码构建
+## 开发与构建
 
-需要 Windows x64、.NET Framework 4.x、Node.js 22、Rust MSVC 工具链及 Visual Studio C++ 构建工具。以下命令使用 Cargo 默认输出目录。
-
-```powershell
-node test.mjs
-node gateway.test.mjs
-cargo test --manifest-path panel/Cargo.toml --locked --release
-cargo build --manifest-path panel/Cargo.toml --locked --release
-.\build.cmd
-Copy-Item .\panel\target\release\gateway-panel.exe .\网关面板.exe
-```
-
-测试使用本地模拟服务，无需 API Key。
-
-## 生成 Windows x64 免安装包
-
-从 [Node.js 官方发行目录](https://nodejs.org/dist/v22.24.0/) 下载 node-v22.24.0-win-x64.zip。使用 Windows PowerShell 或 PowerShell 7，在源码目录运行以下命令，输出路径不能已存在。
+使用 Windows 10/11 x64、Rust stable MSVC 工具链、Visual Studio C++ 构建工具和 Windows SDK。在仓库根目录执行以下命令。
 
 ```powershell
-.\package.ps1 -NodeArchive .\node-v22.24.0-win-x64.zip -Destination "$PWD\OpenAI-Gateway-1.1.0-Windows-x64.zip"
+cargo fmt --check
+cargo test --release --locked
+cargo verify
+cargo package-exe
 ```
 
-打包时核对 Node.js 发行包 SHA-256 和运行文件签名，使用 portable.default.json 作为初始配置。分享生成的 ZIP 即可。使用者完整解压后运行“启动网关.exe”，无需配置 Node.js。更换端口前先停止网关。启动器与停止程序尚未签名。
+`cargo verify` 会额外运行 Windows 桌面集成测试。测试将 EXE 单独复制到临时目录，用独立端口验证配置保存、启停、隐藏、恢复及端口释放。HTTP 用例使用本机模拟上游，无需 API Key。
+
+`cargo package-exe` 使用锁定的依赖构建发布版。默认产物为 `target/x86_64-pc-windows-msvc/release/openai-local-gateway.exe`，分发时只需复制这个文件。自定义 CARGO_TARGET_DIR 时使用对应输出目录。
+
+| 文件 | 职责 |
+| --- | --- |
+| src/main.rs、src/panel.rs、src/tray.rs | Win32 入口、窗口与托盘菜单 |
+| src/config.rs、gateway.default.json | 默认配置、校验和原子写入 |
+| src/server.rs | Tokio 运行时、本地监听、路由校验和上游转发 |
+| src/protocol.rs | 输入转换、工具回合缓存与结果提取 |
+| src/reply.rs | 输出转换、SSE 分片和运行统计 |
+| src/server_tests.rs、tests/portable.rs | 协议、HTTP 和桌面集成测试 |
+
+第三方许可声明见 THIRD-PARTY.txt，已嵌入 EXE，可通过托盘菜单复制。

@@ -1,0 +1,112 @@
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    process::{Child, Command},
+    ptr::null_mut,
+    time::Duration,
+};
+use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn wait(mut check: impl FnMut() -> bool) {
+    for _ in 0..100 {
+        if check() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50))
+    }
+    panic!("等待窗口或服务超时")
+}
+fn health(p: u16) -> bool {
+    let Ok(mut stream) =
+        TcpStream::connect_timeout(&([127, 0, 0, 1], p).into(), Duration::from_millis(200))
+    else {
+        return false;
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    write!(
+        stream,
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf).unwrap();
+    buf.contains("OpenAILocalGateway")
+}
+#[test]
+#[ignore = "需要 Windows 桌面会话"]
+fn standalone() {
+    let dir = std::env::temp_dir().join(format!(
+        "RustGatewaySmoke-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let exe = dir.join("网关.exe");
+    fs::copy(env!("CARGO_BIN_EXE_openai-local-gateway"), &exe).unwrap();
+    let mut child = ChildGuard(Command::new(&exe).current_dir(&dir).spawn().unwrap());
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    unsafe {
+        let mut w: HWND = null_mut();
+        wait(|| {
+            let mut next = FindWindowExW(null_mut(), null_mut(), null_mut(), null_mut());
+            while !next.is_null() {
+                let mut pid = 0;
+                GetWindowThreadProcessId(next, &mut pid);
+                if pid == child.0.id() && !GetDlgItem(next, 8).is_null() {
+                    w = next;
+                    return true;
+                }
+                next = FindWindowExW(null_mut(), next, null_mut(), null_mut());
+            }
+            false
+        });
+        let click = |id| {
+            SendMessageW(GetDlgItem(w, id), BM_CLICK, 0, 0);
+        };
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        click(2);
+        let text: Vec<u16> = port.to_string().encode_utf16().chain([0]).collect();
+        assert_ne!(
+            SendMessageW(GetDlgItem(w, 8), WM_SETTEXT, 0, text.as_ptr() as isize),
+            0
+        );
+        click(7);
+        let file = dir.join("gateway.json");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&file).unwrap()).unwrap()["port"],
+            port
+        );
+        click(1);
+        wait(|| health(port));
+        SendMessageW(w, WM_CLOSE, 0, 0);
+        assert_eq!(IsWindowVisible(w), 0);
+        assert!(health(port));
+        SendMessageW(w, WM_APP + 1, 1, WM_LBUTTONDBLCLK as isize);
+        assert_ne!(IsWindowVisible(w), 0);
+        click(1);
+        wait(|| TcpListener::bind(("127.0.0.1", port)).is_ok());
+        SendMessageW(w, WM_CLOSE, 0, 0);
+        wait(|| child.0.try_wait().unwrap().is_some());
+        assert!(child.0.wait().unwrap().success());
+        fs::remove_file(file).unwrap();
+        fs::remove_file(exe).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+}
