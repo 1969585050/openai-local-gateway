@@ -2,7 +2,7 @@ use crate::journal::Row;
 
 #[derive(Default)]
 pub struct Summary {
-    pub series: [Vec<f64>; 3],
+    pub series: [Vec<Option<f64>>; 3],
     pub avg: String,
     pub first: String,
     pub speed: String,
@@ -21,16 +21,20 @@ impl Summary {
             let ok = (200..300).contains(&row.code);
 
             if ok {
-                data.series[0].push(ms as f64);
+                data.series[0].push(Some(ms as f64));
+                data.series[1].push(row.first.map(|v| v as f64));
+                data.series[2].push(
+                    row.output
+                        .filter(|_| ms > 0)
+                        .map(|t| t as f64 * 1000. / ms as f64),
+                );
                 sum += ms;
                 count += 1;
                 if let Some(v) = row.first {
-                    data.series[1].push(v as f64);
                     first += v;
                     n += 1;
                 }
                 if let Some(t) = row.output.filter(|_| ms > 0) {
-                    data.series[2].push(t as f64 * 1000. / ms as f64);
                     tokens += t as u128;
                     time += ms;
                 }

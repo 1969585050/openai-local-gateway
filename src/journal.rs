@@ -159,11 +159,23 @@ mod tests {
             r.output = Some(50);
         });
         log.begin("responses").finish(429, "");
+        let other = log.begin("models");
+        other.edit(|r| {
+            r.duration = Some(2000);
+            r.code = 200;
+        });
         let p = crate::performance::Summary::from_rows(&log.snapshot());
         assert_eq!(p.avg, "2.00 s");
         assert_eq!(p.speed, "25.0");
         assert_eq!(p.first, "200 ms");
-        assert_eq!(p.series, [vec![2000.], vec![200.], vec![25.]])
+        assert_eq!(
+            p.series,
+            [
+                vec![Some(2000.), Some(2000.)],
+                vec![Some(200.), None],
+                vec![Some(25.), None]
+            ]
+        )
     }
     #[test]
     fn bounded_private_log() {

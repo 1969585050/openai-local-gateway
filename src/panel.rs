@@ -17,8 +17,8 @@ use windows_sys::Win32::{
     System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*},
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
-const W: i32 = 572;
-const H: i32 = 236;
+const W: i32 = 500;
+const H: i32 = 192;
 const PAGE: usize = 4;
 fn blend(a: u32, b: u32, t: f64) -> u32 {
     let mut out = 0;
@@ -28,10 +28,10 @@ fn blend(a: u32, b: u32, t: f64) -> u32 {
     }
     out
 }
-const BLUE: u32 = 0x91eaff;
+const BLUE: u32 = 0x81daca;
 const TEXT: u32 = 0xf7fbff;
-const DIM: u32 = 0xd1def0;
-const LINE: u32 = 0x466081;
+const DIM: u32 = 0xc3ccd1;
+const LINE: u32 = 0x41484e;
 const WHITE: u32 = 0xffffff;
 const PATHS: [&str; 3] = ["/v1", "/convert/v1", "/direct/v1"];
 fn wide(s: &str) -> Vec<u16> {
@@ -80,72 +80,51 @@ impl Canvas {
     unsafe fn performance(&self, rows: &[crate::journal::Row]) {
         let p = crate::performance::Summary::from_rows(rows);
 
-        for (i, (title, value, ink)) in [
-            ("平均耗时", p.avg, 0x49d4f6),
-            ("平均首字", p.first, 0xb49aff),
-            ("输出 tok/s", p.speed, 0x4ee6ae),
+        let peak = |values: &[Option<f64>]| values.iter().flatten().copied().fold(1f64, f64::max);
+        let ms = peak(&p.series[0]).max(peak(&p.series[1]));
+        for y in [50, 74, 98] {
+            self.block(rect(194, y, 284, 1), 0x394047, 0);
+        }
+        SetBkMode(self.0, TRANSPARENT as i32);
+        for (i, (title, value, ink, style)) in [
+            ("平均耗时", p.avg, BLUE, PS_SOLID),
+            ("平均首字", p.first, WHITE, PS_DASH),
+            ("输出 tok/s", p.speed, 0xb5c1cc, PS_DOT),
         ]
-        .iter()
+        .into_iter()
         .enumerate()
         {
-            let x = 10 + i as i32 * 186;
-            self.block(rect(x + 10, 58, 6, 6), *ink, 3);
-            self.label(x + 21, 49, 135, title, 12, 0xe8f3ff, false);
-            self.text(
-                rect(x + 9, 70, 93, 34),
-                value,
-                19,
-                WHITE,
-                false,
-                false,
-                false,
-            );
+            let y = 41 + i as i32 * 21;
+            self.label(45, y, 73, title, 12, DIM, false);
+            self.label(119, y, 73, &value, 14, TEXT, true);
+            let pen = CreatePen(style, 1, color(ink));
+            let old = SelectObject(self.0, pen);
+            MoveToEx(self.0, scale(18), scale(y + 12), nil());
+            LineTo(self.0, scale(39), scale(y + 12));
             let values = &p.series[i];
-            if values.is_empty() {
-                self.block(rect(x + 99, 102, 75, 1), 0x6983a3, 0);
-                continue;
-            }
-            let peak = values.iter().copied().fold(1f64, f64::max);
-            let width = scale(76);
-            let height = scale(40);
-            let base = scale(108);
-            let left = scale(x + 97);
-            let mut prev = None;
-            // 逐列线性插值，仅连接实际样本，曲线下方淡出。
-            for dx in 0..=width {
-                let pos = dx as f64 * (values.len() - 1) as f64 / width as f64;
-                let k = pos.floor() as usize;
-                let a = values[k];
-                let b = values.get(k + 1).copied().unwrap_or(a);
-                let v = a + (b - a) * pos.fract();
-                let y = (v / peak * height as f64).round() as i32;
-                if values.len() > 1 {
-                    for h in 0..y {
-                        SetPixelV(
-                            self.0,
-                            left + dx,
-                            base - h,
-                            color(blend(
-                                glass::chart_pixel(left + dx, base - h),
-                                *ink,
-                                0.28 * h as f64 / height as f64,
-                            )),
-                        );
-                    }
-                    let last = prev.unwrap_or(y);
-                    for h in y.min(last)..=y.max(last) {
-                        SetPixelV(self.0, left + dx, base - h, color(*ink));
-                    }
-                    prev = Some(y);
+            let max = if i == 2 { peak(values) } else { ms };
+            // 同一列对应同一请求，缺失的指标断开绘制。
+            let mut connected = false;
+            for (j, v) in values.iter().enumerate() {
+                let Some(v) = v else {
+                    connected = false;
+                    continue;
+                };
+                let x =
+                    477 - 282 * (values.len() - 1 - j) as i32 / (values.len() - 1).max(1) as i32;
+                let y = 98 - (48. * v / max).round() as i32;
+                if connected {
+                    LineTo(self.0, scale(x), scale(y));
+                } else {
+                    MoveToEx(self.0, scale(x), scale(y), nil());
                 }
-                if dx == width {
-                    self.block(
-                        rect(x + 171, 106 - (40. * v / peak).round() as i32, 5, 5),
-                        *ink,
-                        3,
-                    );
+                if values.get(j + 1).is_none_or(Option::is_none) {
+                    self.block(rect(x - 2, y - 2, 4, 4), ink, 2);
                 }
+                connected = true;
             }
+            SelectObject(self.0, old);
+            DeleteObject(pen);
         }
     }
     unsafe fn block(&self, r: RECT, bg: u32, radius: i32) {
@@ -423,7 +402,7 @@ impl App {
             },
         );
         let (state, accent) = match self.status {
-            Status::Online(_) => ("运行中", 0x77e7c0),
+            Status::Online(_) => ("运行中", BLUE),
             Status::Offline if self.pending.is_some() => ("切换中", 0xffba72),
             Status::Offline if self.legacy => ("旧版运行", 0xffba72),
             _ => ("已停止", 0xdbdfec),
@@ -431,7 +410,7 @@ impl App {
         c.block(rect(15, 16, 8, 8), accent, 4);
         c.label(30, 8, 70, state, 14, accent, true);
         c.text(
-            rect(105, 8, 160, 24),
+            rect(93, 8, 144, 24),
             &format!("127.0.0.1:{}", port(&self.data)),
             14,
             0xf3f9ff,
@@ -445,7 +424,7 @@ impl App {
 
             if rows.is_empty() {
                 c.text(
-                    rect(18, 90, 536, 50),
+                    rect(18, 68, 464, 50),
                     "暂无请求",
                     15,
                     DIM,
@@ -455,20 +434,20 @@ impl App {
                 );
             }
             for (i, r) in rows.iter().skip(self.page * PAGE).take(PAGE).enumerate() {
-                let y = 49 + i as i32 * 35;
+                let y = 41 + i as i32 * 26;
                 if i > 0 {
-                    c.block(rect(22, y, 527, 1), LINE, 0)
+                    c.block(rect(16, y, 468, 1), LINE, 0)
                 }
                 let ink = match r.code {
                     0 => BLUE,
                     200..=299 => 0x72fbd0,
                     _ => 0xff9a9f,
                 };
-                c.label(20, y + 5, 64, &r.time, 12, DIM, false);
+                c.label(16, y + 1, 60, &r.time, 12, DIM, false);
                 c.label(
-                    90,
-                    y + 5,
-                    148,
+                    78,
+                    y + 1,
+                    121,
                     if r.model == "—" {
                         &r.endpoint
                     } else {
@@ -478,10 +457,10 @@ impl App {
                     TEXT,
                     true,
                 );
-                c.label(239, y + 5, 65, r.mode, 12, DIM, false);
-                c.label(307, y + 5, 87, &r.status, 12, ink, true);
-                c.label(397, y + 5, 76, &r.elapsed(), 12, TEXT, false);
-                c.label(476, y + 5, 78, &r.tokens(), 12, DIM, false);
+                c.label(202, y + 1, 55, r.mode, 12, DIM, false);
+                c.label(259, y + 1, 78, &r.status, 12, ink, true);
+                c.label(339, y + 1, 70, &r.elapsed(), 12, TEXT, false);
+                c.label(412, y + 1, 73, &r.tokens(), 12, DIM, false);
             }
             let page = format!(
                 "{} 条   ·   第 {} / {} 页",
@@ -490,9 +469,9 @@ impl App {
                 rows.len().div_ceil(PAGE).max(1)
             );
             c.label(
-                15,
-                202,
-                210,
+                14,
+                156,
+                180,
                 if feedback { &self.feedback } else { &page },
                 13,
                 DIM,
@@ -501,35 +480,35 @@ impl App {
             return;
         }
         if self.editing {
-            c.label(16, 54, 78, "监听端口", 13, TEXT, true);
+            c.label(16, 47, 70, "监听端口", 13, TEXT, true);
             c.label(
-                220,
-                54,
-                330,
+                198,
+                47,
+                283,
                 "1024 – 65535   ·   停止网关后保存",
                 13,
                 DIM,
                 false,
             );
-            c.label(16, 96, 78, "转换模型", 13, TEXT, true);
+            c.label(16, 78, 70, "转换模型", 13, TEXT, true);
             c.label(
-                100,
-                164,
-                440,
+                88,
+                123,
+                390,
                 "每行一个模型，末尾可用 * 匹配前缀",
                 12,
                 DIM,
                 false,
             );
             if feedback {
-                c.label(16, 202, 373, &self.feedback, 13, BLUE, false)
+                c.label(16, 156, 320, &self.feedback, 13, BLUE, false)
             }
             return;
         }
         c.performance(&LOG.snapshot());
 
         c.text(
-            rect(23, 169, 440, 24),
+            rect(21, 153, 392, 24),
             &self.address(self.mode),
             15,
             TEXT,
@@ -556,7 +535,8 @@ impl App {
         } else {
             String::new()
         };
-        c.label(15, 205, 540, &hint, 12, DIM, false);
+        c.block(rect(20, 148, 460, 1), LINE, 0);
+        c.text(rect(260, 119, 219, 24), &hint, 12, DIM, false, false, false);
     }
 }
 unsafe fn button_text(w: HWND) -> String {
@@ -591,21 +571,21 @@ unsafe fn copy(w: HWND, text: &str) -> Result<(), String> {
 }
 unsafe fn add_controls(w: HWND) {
     for (id, t, x, y, width, height) in [
-        (1, "启动网关", 468, 6, 94, 28),
-        (2, "设置", 403, 6, 58, 28),
-        (20, "请求日志", 310, 6, 85, 28),
-        (21, "复制全部", 241, 198, 88, 29),
-        (22, "清空", 336, 198, 59, 29),
-        (23, "上一页", 403, 198, 76, 29),
-        (24, "下一页", 486, 198, 76, 29),
-        (3, "自动转换", 11, 126, 92, 28),
-        (4, "强制转换", 109, 126, 92, 28),
-        (5, "直接转发", 207, 126, 92, 28),
-        (25, "复制", 488, 168, 66, 27),
-        (6, "取消", 400, 198, 66, 29),
-        (7, "保存", 475, 198, 83, 29),
-        (8, "", 99, 52, 110, 28),
-        (9, "", 99, 91, 457, 70),
+        (1, "启动网关", 400, 6, 92, 28),
+        (2, "设置", 338, 6, 56, 28),
+        (20, "请求日志", 249, 6, 83, 28),
+        (21, "复制全部", 200, 154, 80, 27),
+        (22, "清空", 286, 154, 56, 27),
+        (23, "上一页", 348, 154, 69, 27),
+        (24, "下一页", 423, 154, 69, 27),
+        (3, "自动转换", 14, 119, 76, 25),
+        (4, "强制转换", 92, 119, 76, 25),
+        (5, "直接转发", 170, 119, 76, 25),
+        (25, "复制", 425, 153, 60, 25),
+        (6, "取消", 345, 154, 66, 27),
+        (7, "保存", 419, 154, 73, 27),
+        (8, "", 88, 46, 98, 26),
+        (9, "", 88, 78, 395, 45),
     ] {
         let edit = matches!(id, 8 | 9);
         let style = if edit {
@@ -658,17 +638,16 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
                 .is_some_and(|a| a.as_ref().is_some_and(|a| a.mode == id as usize - 3))
         });
     let (tint, alpha, fg) = match id {
-        1 if t == "结束并启动" => (0xffc576, 0.94, 0x442705),
-        1 if t == "停止网关" => (0x9e2442, 0.82, WHITE),
-        1 => (0x62f0d5, 0.94, 0x042d33),
-        22 => (0x902443, 0.76, WHITE),
-        7 | 25 => (0xb9eaff, 0.89, 0x092d59),
-        _ if selected => (0x9aeeff, 0.94, 0x072c49),
-        _ => (0x0a1835, 0.52, WHITE),
+        1 if t == "停止网关" => (0x384147, 0.9, WHITE),
+        1 | 7 => (BLUE, 0.96, 0x10231f),
+        _ if selected => (0x37554f, 0.94, 0xc1fff4),
+        3..=5 => (0, 0., DIM),
+        25 => (0x35423f, 0.9, BLUE),
+        _ => (0x343a40, 0.78, TEXT),
     };
     let pressed = d.itemState & ODS_SELECTED != 0;
     if pressed {
-        glass::button(d, 0x1c4977, 0.9)
+        glass::button(d, 0x465157, 0.9)
     } else {
         glass::button(d, tint, alpha)
     }
@@ -806,9 +785,9 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_CTLCOLOREDIT => {
             let dc = wp as HDC;
-            SetBkColor(dc, color(0x142541));
+            SetBkColor(dc, color(0x16191d));
             SetTextColor(dc, color(TEXT));
-            SetDCBrushColor(dc, color(0x142541));
+            SetDCBrushColor(dc, color(0x16191d));
             GetStockObject(DC_BRUSH) as isize
         }
         WM_DRAWITEM => {
@@ -906,7 +885,7 @@ pub fn run() {
         AdjustWindowRect(&mut r, style, 0);
         let (width, height) = (r.right - r.left, r.bottom - r.top);
         let w = CreateWindowExW(
-            0,
+            WS_EX_LAYERED,
             class.as_ptr(),
             title.as_ptr(),
             style,
@@ -931,11 +910,12 @@ pub fn run() {
         use windows_sys::Win32::Graphics::Dwm::*;
         for (key, value) in [
             (DWMWA_USE_IMMERSIVE_DARK_MODE, 1u32),
-            (DWMWA_CAPTION_COLOR, color(0x17223b)),
+            (DWMWA_CAPTION_COLOR, color(0x15191d)),
             (DWMWA_TEXT_COLOR, color(WHITE)),
         ] {
             DwmSetWindowAttribute(w, key as u32, (&value as *const u32).cast(), 4);
         }
+        SetLayeredWindowAttributes(w, 0, 226, LWA_ALPHA);
         ShowWindow(w, SW_SHOW);
         let restart = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         let mut msg: MSG = zeroed();
