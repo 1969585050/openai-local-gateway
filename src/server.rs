@@ -141,6 +141,33 @@ fn header<'a>(h: &'a HeaderMap, k: &str) -> &'a str {
     h.get(k).and_then(|v| v.to_str().ok()).unwrap_or_default()
 }
 async fn handle(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    let endpoint = route(req.uri().path(), req.method())
+        .map(|(_, p)| {
+            if p.starts_with("models/") {
+                "models/:id".to_owned()
+            } else {
+                p
+            }
+        })
+        .unwrap_or_else(|| "未知接口".to_owned());
+    let trace = if req.uri().path() == "/health" || req.method() == Method::OPTIONS {
+        None
+    } else {
+        Some(crate::journal::LOG.begin(&endpoint))
+    };
+    let res = dispatch(&g, req, trace.as_ref()).await;
+    if let Some(t) = trace {
+        if !res.status().is_success() || Arc::strong_count(&t) == 1 {
+            t.finish(res.status().as_u16(), "")
+        }
+    }
+    res
+}
+async fn dispatch(
+    g: &Gateway,
+    req: Request,
+    trace: Option<&Arc<crate::journal::Trace>>,
+) -> Response {
     let h = req.headers();
     let host = header(h, "host").to_ascii_lowercase();
     let p = port(&g.config);
@@ -176,7 +203,11 @@ async fn handle(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     {
         Json(g.stats.health()).into_response()
     } else {
-        proxy(&g, req).await.unwrap_or_else(|r| r)
+        if let Some(t) = trace {
+            proxy(g, req, t).await.unwrap_or_else(|r| r)
+        } else {
+            error(404, "Unsupported endpoint", None)
+        }
     };
     let h = res.headers_mut();
     h.insert("cache-control", "no-store".parse().unwrap());
@@ -190,7 +221,11 @@ async fn handle(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     }
     res
 }
-async fn proxy(g: &Gateway, req: Request) -> Result<Response, Response> {
+async fn proxy(
+    g: &Gateway,
+    req: Request,
+    trace: &Arc<crate::journal::Trace>,
+) -> Result<Response, Response> {
     let (parts, body) = req.into_parts();
     let (mode, mut path) = route(parts.uri.path(), &parts.method)
         .ok_or_else(|| error(404, "Unsupported endpoint", None))?;
@@ -226,6 +261,7 @@ async fn proxy(g: &Gateway, req: Request) -> Result<Response, Response> {
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| error(400, "Missing model", Some("model")))?;
+            trace.model(model);
             let matched = g.config["convertModels"]
                 .as_array()
                 .unwrap()
@@ -236,6 +272,11 @@ async fn proxy(g: &Gateway, req: Request) -> Result<Response, Response> {
                         .map_or(m == model, |s| model.starts_with(s))
                 });
             if mode == "convert" || matched {
+                trace.mode(if b["stream"] == true {
+                    "流式转换"
+                } else {
+                    "协议转换"
+                });
                 let scope = Sha256::digest(
                     serde_json::to_vec(&(
                         auth,
@@ -273,10 +314,17 @@ async fn proxy(g: &Gateway, req: Request) -> Result<Response, Response> {
                     scope,
                 ));
             }
+        } else if bytes.len() <= 1024 * 1024 && bytes.first() == Some(&b'{') {
+            if let Ok(v) = serde_json::from_slice::<V>(&bytes) {
+                if let Some(m) = v["model"].as_str() {
+                    trace.model(m)
+                }
+            }
         }
         data = Some(bytes);
     }
     if chat.is_none() {
+        trace.mode("直接转发");
         stats.forwarded.fetch_add(1, Relaxed);
     }
     let url = format!(
@@ -293,7 +341,19 @@ async fn proxy(g: &Gateway, req: Request) -> Result<Response, Response> {
     if let Some(bytes) = data {
         request = request.body(bytes)
     }
-    let up = request.send().await.map_err(|_| fail())?;
+    let up = request.send().await.map_err(|e| {
+        trace.finish(
+            502,
+            if e.is_timeout() {
+                "请求超时"
+            } else if e.is_connect() {
+                "连接失败"
+            } else {
+                "上游异常"
+            },
+        );
+        fail()
+    })?;
     let status = up.status();
     stats.last.store(status.as_u16() as usize, Relaxed);
     let meta = up.headers().clone();
@@ -301,20 +361,23 @@ async fn proxy(g: &Gateway, req: Request) -> Result<Response, Response> {
     {
         let reply = Reply::new(&model, usage, scope, guard.take().unwrap());
         if stream {
-            reply.stream(up.bytes_stream())
+            reply.stream(up.bytes_stream(), trace.clone())
         } else {
-            reply
-                .single(&up.json().await.map_err(|_| fail())?)
-                .ok_or_else(fail)?
+            let body: V = up.json().await.map_err(|_| fail())?;
+            trace.usage(&body["usage"]);
+            reply.single(&body).ok_or_else(fail)?
         }
     } else {
         let mut source = up.bytes_stream();
+        let trace = trace.clone();
         let body = Body::from_stream(async_stream::stream! {
             // 客户端中断或流结束时一起释放请求计数。
             let _guard = guard;
             while let Some(item) = source.next().await {
+                if item.is_err(){trace.finish(502,"转发中断")}
                 yield item
             }
+            trace.finish(status.as_u16(),"");
         });
         let mut r = (status, body).into_response();
         r.headers_mut().insert(

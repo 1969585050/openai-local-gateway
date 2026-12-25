@@ -81,6 +81,13 @@ fn standalone() {
             SendMessageW(GetDlgItem(w, id), BM_CLICK, 0, 0);
         };
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        click(20);
+        assert_ne!(IsWindowVisible(GetDlgItem(w, 22)), 0);
+        click(24);
+        click(23);
+        click(22);
+        click(20);
+        assert_ne!(IsWindowVisible(GetDlgItem(w, 2)), 0);
         click(2);
         let text: Vec<u16> = port.to_string().encode_utf16().chain([0]).collect();
         assert_ne!(

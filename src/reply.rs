@@ -84,7 +84,12 @@ impl Reply {
         }
         format!("data: {v}\n\n")
     }
-    fn event(&self, line: &[u8], sent: &mut bool) -> Option<(String, bool)> {
+    fn event(
+        &self,
+        line: &[u8],
+        sent: &mut bool,
+        trace: &crate::journal::Trace,
+    ) -> Option<(String, bool)> {
         let Some(data) = line.strip_prefix(b"data:") else {
             return Some((String::new(), false));
         };
@@ -97,11 +102,15 @@ impl Reply {
         match e["type"].as_str()? {
             "response.output_text.delta" | "response.refusal.delta" => {
                 s = self.chunk(json!({"content":e["delta"].as_str()?}), None);
-                *sent = true;
+                if !*sent && !e["delta"].as_str()?.is_empty() {
+                    trace.first();
+                    *sent = true;
+                }
             }
             "response.failed" | "error" => return None,
             "response.completed" | "response.incomplete" => {
                 let mut out = self.result(&e["response"])?;
+                trace.usage(&e["response"]["usage"]);
                 if !*sent && !out.text.is_empty() {
                     s += &self.chunk(json!({"content":out.text}), None)
                 }
@@ -132,6 +141,7 @@ impl Reply {
             + Send
             + Unpin
             + 'static,
+        trace: Arc<crate::journal::Trace>,
     ) -> Response {
         let body = Body::from_stream(async_stream::stream! {
             yield Ok::<_, std::convert::Infallible>(self.chunk(json!({"role":"assistant"}), None));
@@ -143,12 +153,14 @@ impl Reply {
                     if line.len() + part.len() > 64 * 1024 * 1024 { break 'read }
                     line.extend_from_slice(part);
                     if !line.ends_with(b"\n") { continue }
-                    let Some((message, done)) = self.event(&line, &mut sent) else { break 'read };
+                    let Some((message, done)) = self.event(&line, &mut sent,&trace) else { break 'read };
                     line.clear();
+                    if done {trace.finish(200,"");}
                     if !message.is_empty() { yield Ok(message) }
                     if done { return }
                 }
             }
+            trace.finish(502,"流式中断");
             yield Ok("data: {\"error\":{\"message\":\"Upstream stream failed\"}}\n\n".to_owned());
         });
         ([("content-type", "text/event-stream; charset=utf-8")], body).into_response()

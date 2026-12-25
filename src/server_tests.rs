@@ -47,12 +47,16 @@ async fn fragmented_sse() {
         "data: {}\r\n\r\ndata: {end}\n\n",
         json!({"type":"response.output_text.delta","delta":"你好"})
     );
-    let response = reply.stream(futures_util::stream::iter(
-        events
-            .into_bytes()
-            .into_iter()
-            .map(|b| Ok(Bytes::from(vec![b]))),
-    ));
+    let log = Arc::new(crate::journal::Journal::default());
+    let response = reply.stream(
+        futures_util::stream::iter(
+            events
+                .into_bytes()
+                .into_iter()
+                .map(|b| Ok(Bytes::from(vec![b]))),
+        ),
+        log.begin("chat/completions"),
+    );
     let raw = String::from_utf8(
         to_bytes(response.into_body(), 65536)
             .await
@@ -60,6 +64,9 @@ async fn fragmented_sse() {
             .to_vec(),
     )
     .unwrap();
+    assert_eq!(log.snapshot()[0].code, 200);
+    assert!(log.snapshot()[0].first.is_some());
+    assert_eq!(log.snapshot()[0].total, Some(7));
     assert_eq!(raw.matches("你好").count(), 1);
     assert!(raw.ends_with("data: [DONE]\n\n"));
     assert!(raw.contains("\"total_tokens\":7"));
@@ -221,4 +228,25 @@ async fn http_contract() {
         health().send().await.unwrap().json::<V>().await.unwrap()["converted"],
         3
     );
+    let entries = crate::journal::LOG.snapshot();
+    assert!(entries
+        .iter()
+        .any(|r| r.code == 429 && r.model == "test-error" && r.mode == "协议转换"));
+    assert!(entries
+        .iter()
+        .any(|r| r.code == 200 && r.mode == "直接转发"));
+    assert!(entries.iter().any(|r| r.code == 401));
+    assert!(!entries.iter().any(|r| r.line().contains("hello")
+        || r.line().contains("Bearer")
+        || r.endpoint == "health"));
+}
+#[tokio::test]
+async fn stream_error_is_logged() {
+    let log = Arc::new(crate::journal::Journal::default());
+    let stats = Arc::new(Stats::default());
+    stats.active.store(1, Relaxed);
+    let reply = Reply::new("model", true, [0; 32], Active(stats));
+    let response = reply.stream(futures_util::stream::empty(), log.begin("chat/completions"));
+    let _ = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(log.snapshot()[0].code, 502);
 }

@@ -1,3 +1,4 @@
+use crate::journal::LOG;
 use crate::legacy;
 use crate::{config, server::Service, tray};
 use config::{port, Status};
@@ -16,7 +17,7 @@ use windows_sys::Win32::{
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 const W: i32 = 632;
-const H: i32 = 498;
+const H: i32 = 610;
 const NAVY: u32 = 0x192a43;
 const BLUE: u32 = 0x215fca;
 const TEXT: u32 = 0x192941;
@@ -68,6 +69,75 @@ unsafe fn font(sz: i32, bold: bool, mono: bool) -> HFONT {
 }
 struct Canvas(HDC);
 impl Canvas {
+    unsafe fn performance(&self, y: i32, rows: &[crate::journal::Row]) {
+        let p = crate::performance::Summary::from_rows(rows);
+        self.block(rect(22, y, 588, 100), WHITE, 12);
+        self.label(39, y + 9, 110, "响应耗时", 14, TEXT, true);
+        self.label(
+            137,
+            y + 9,
+            92,
+            &format!("最近 {} 次", p.samples.len()),
+            12,
+            DIM,
+            false,
+        );
+        let peak = p.samples.iter().map(|v| v.0).max().unwrap_or(0);
+        if !p.samples.is_empty() {
+            self.label(220, y + 9, 94, &format!("峰值 {} ms", peak), 12, DIM, false);
+        }
+        self.block(rect(40, y + 83, 263, 1), LINE, 0);
+        self.block(rect(40, y + 60, 263, 1), BG, 0);
+        if p.samples.is_empty() {
+            self.text(
+                rect(40, y + 43, 263, 34),
+                "等待请求数据",
+                13,
+                DIM,
+                false,
+                false,
+                true,
+            );
+        }
+        for (i, (ms, ok)) in p.samples.iter().enumerate() {
+            let h = ((*ms * 45 / peak.max(1)) as i32).max(4);
+            self.block(
+                rect(40 + 11 * i as i32, y + 83 - h, 8, h),
+                if *ok {
+                    if i + 1 == p.samples.len() {
+                        BLUE
+                    } else {
+                        0x80abef
+                    }
+                } else {
+                    0xd44047
+                },
+                3,
+            );
+        }
+        self.block(rect(314, y + 14, 1, 72), LINE, 0);
+        for (i, (title, val)) in [
+            ("平均耗时", p.avg),
+            ("平均首字", p.first),
+            ("输出 tok/s", p.speed),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let x = 319 + 95 * i as i32;
+            self.text(rect(x, y + 16, 95, 24), title, 13, DIM, false, false, true);
+            self.text(
+                rect(x, y + 43, 95, 34),
+                val,
+                17,
+                if i == 2 { 0x087b57 } else { TEXT },
+                true,
+                true,
+                true,
+            );
+        }
+    }
+
     unsafe fn block(&self, r: RECT, bg: u32, radius: i32) {
         let brush = CreateSolidBrush(color(bg));
         let old = SelectObject(self.0, brush);
@@ -121,6 +191,8 @@ struct App {
     data: Value,
     status: Status,
     editing: bool,
+    logs: bool,
+    page: usize,
     feedback: String,
     until: Instant,
     legacy: bool,
@@ -194,6 +266,12 @@ impl App {
         InvalidateRect(w, nil(), 0);
     }
     unsafe fn switch(&mut self, w: HWND, edit: bool) {
+        self.logs = false;
+        for id in 21..=24 {
+            ShowWindow(GetDlgItem(w, id), SW_HIDE);
+        }
+        ShowWindow(GetDlgItem(w, 20), if edit { SW_HIDE } else { SW_SHOW });
+        SetWindowTextW(GetDlgItem(w, 20), wide("请求日志").as_ptr());
         self.editing = edit;
         self.feedback.clear();
         for id in 2..=9 {
@@ -243,6 +321,44 @@ impl App {
                 self.feedback.clear();
                 self.tick(w);
             }
+            20 => {
+                if self.logs {
+                    self.switch(w, false)
+                } else {
+                    self.logs = true;
+                    self.page = 0;
+                    self.feedback.clear();
+                    SetWindowTextW(GetDlgItem(w, 20), wide("返回首页").as_ptr());
+                    for id in 2..=5 {
+                        ShowWindow(GetDlgItem(w, id), SW_HIDE);
+                    }
+                    for id in 21..=24 {
+                        ShowWindow(GetDlgItem(w, id), SW_SHOW);
+                    }
+                }
+            }
+            21 => {
+                let rows = LOG.snapshot();
+                if rows.is_empty() {
+                    return Err("暂无可复制的日志".into());
+                }
+                copy(
+                    w,
+                    &rows
+                        .iter()
+                        .map(|r| r.line())
+                        .collect::<Vec<_>>()
+                        .join("\r\n"),
+                )?;
+                self.notice("已复制全部请求日志");
+            }
+            22 => {
+                LOG.clear();
+                self.page = 0;
+                self.notice("已清空日志");
+            }
+            23 => self.page = self.page.saturating_sub(1),
+            24 => self.page = (self.page + 1).min(LOG.snapshot().len().saturating_sub(1) / 5),
             2 => self.switch(w, true),
             3..=5 => {
                 let addr = self.address((id - 3) as usize);
@@ -293,7 +409,7 @@ impl App {
         c.block(rect(89, 59, 8, 8), accent, 4);
         c.label(105, 51, 69, state, 13, accent, true);
         c.text(
-            rect(174, 51, 190, 24),
+            rect(174, 51, 150, 24),
             &format!("127.0.0.1:{}", port(&self.data)),
             14,
             0xd2dded,
@@ -301,6 +417,108 @@ impl App {
             true,
             false,
         );
+        if self.logs {
+            let rows = LOG.snapshot();
+            c.label(
+                26,
+                117,
+                325,
+                &format!("请求日志  ·  {} / 200", rows.len()),
+                17,
+                TEXT,
+                true,
+            );
+            c.performance(156, &rows);
+            c.block(rect(22, 272, 588, 268), WHITE, 10);
+            if rows.is_empty() {
+                c.text(
+                    rect(32, 361, 568, 50),
+                    "暂无请求",
+                    18,
+                    TEXT,
+                    true,
+                    false,
+                    true,
+                );
+                c.text(
+                    rect(32, 405, 568, 28),
+                    "客户端通过网关发送请求后，日志会自动显示",
+                    14,
+                    DIM,
+                    false,
+                    false,
+                    true,
+                );
+            }
+            for (i, row) in rows.iter().skip(self.page * 5).take(5).enumerate() {
+                let y = 275 + 52 * i as i32;
+                if i > 0 {
+                    c.block(rect(36, y, 560, 1), LINE, 0)
+                }
+                let ink = match row.code {
+                    0 => BLUE,
+                    200..=299 => 0x087b57,
+                    _ => 0xb43d30,
+                };
+                c.text(
+                    rect(38, y + 4, 84, 22),
+                    &row.time,
+                    14,
+                    DIM,
+                    false,
+                    true,
+                    false,
+                );
+                c.label(
+                    128,
+                    y + 3,
+                    314,
+                    if row.model == "—" {
+                        &row.endpoint
+                    } else {
+                        &row.model
+                    },
+                    14,
+                    TEXT,
+                    true,
+                );
+                c.label(452, y + 3, 144, &row.status, 14, ink, true);
+                c.label(38, y + 24, 88, row.mode, 13, BLUE, false);
+                c.label(
+                    128,
+                    y + 24,
+                    220,
+                    if row.model == "—" {
+                        "—"
+                    } else {
+                        &row.endpoint
+                    },
+                    13,
+                    DIM,
+                    false,
+                );
+                c.label(452, y + 24, 144, &row.elapsed(), 13, DIM, false);
+                c.label(352, y + 24, 96, &row.tokens(), 12, BLUE, false);
+            }
+            if Instant::now() < self.until && !self.feedback.is_empty() {
+                c.label(26, 563, 386, &self.feedback, 13, BLUE, false)
+            } else {
+                c.label(
+                    26,
+                    563,
+                    385,
+                    &format!(
+                        "第 {} / {} 页    ·    仅保存在内存，退出后清空",
+                        self.page + 1,
+                        rows.len().div_ceil(5).max(1)
+                    ),
+                    13,
+                    DIM,
+                    false,
+                )
+            }
+            return;
+        }
         if self.editing {
             c.label(26, 116, 400, "网关设置", 18, TEXT, true);
             c.label(26, 153, 120, "监听端口", 14, TEXT, true);
@@ -308,7 +526,7 @@ impl App {
             c.label(26, 202, 120, "转换模型", 14, TEXT, true);
             c.label(
                 26,
-                352,
+                464,
                 585,
                 "每行一个模型，末尾可用 * 匹配前缀。其他模型直接转发。",
                 13,
@@ -317,7 +535,7 @@ impl App {
             );
             c.label(
                 26,
-                380,
+                492,
                 575,
                 "保存前请先停止网关。更换端口后，客户端地址也需要更新。",
                 13,
@@ -355,11 +573,12 @@ impl App {
                     false,
                 );
             }
-            c.label(25, 221, 136, "接入地址", 17, TEXT, true);
-            c.label(398, 221, 218, "客户端选择 OpenAI 兼容接口", 13, DIM, false);
-            c.block(rect(22, 257, 588, 174), WHITE, 12);
+            c.performance(218, &LOG.snapshot());
+            c.label(25, 333, 136, "接入地址", 17, TEXT, true);
+            c.label(398, 333, 218, "客户端选择 OpenAI 兼容接口", 13, DIM, false);
+            c.block(rect(22, 369, 588, 174), WHITE, 12);
             for (i, name) in ["自动转换", "强制转换", "直接转发"].iter().enumerate() {
-                let y = 257 + i as i32 * 58;
+                let y = 369 + i as i32 * 58;
                 if i > 0 {
                     c.block(rect(40, y, 553, 1), LINE, 0)
                 }
@@ -402,7 +621,7 @@ impl App {
         };
         c.label(
             26,
-            451,
+            563,
             if self.editing { 368 } else { 455 },
             &hint,
             13,
@@ -410,7 +629,7 @@ impl App {
             false,
         );
         if !self.editing {
-            c.label(467, 451, 160, "关闭面板不停止网关", 13, DIM, false);
+            c.label(467, 563, 160, "关闭面板不停止网关", 13, DIM, false);
         }
     }
 }
@@ -448,16 +667,21 @@ unsafe fn copy(w: HWND, text: &str) -> Result<(), String> {
 unsafe fn add_controls(w: HWND) {
     for (id, t, x, y, width, height) in [
         (1, "重新检测", 498, 30, 108, 38),
-        (2, "设置", 405, 30, 80, 38),
-        (3, "复制", 520, 270, 70, 32),
-        (4, "复制", 520, 328, 70, 32),
-        (5, "复制", 520, 386, 70, 32),
-        (6, "取消", 403, 443, 85, 36),
-        (7, "保存配置", 498, 443, 109, 36),
+        (2, "设置", 427, 30, 62, 38),
+        (20, "请求日志", 331, 30, 87, 38),
+        (21, "复制全部", 434, 114, 94, 32),
+        (22, "清空", 539, 114, 68, 32),
+        (23, "上一页", 423, 556, 86, 34),
+        (24, "下一页", 521, 556, 86, 34),
+        (3, "复制", 520, 382, 70, 32),
+        (4, "复制", 520, 440, 70, 32),
+        (5, "复制", 520, 498, 70, 32),
+        (6, "取消", 403, 555, 85, 36),
+        (7, "保存配置", 498, 555, 109, 36),
         (8, "", 143, 149, 129, 33),
-        (9, "", 143, 201, 463, 140),
+        (9, "", 143, 201, 463, 252),
     ] {
-        let edit = id >= 8;
+        let edit = matches!(id, 8 | 9);
         let style = if edit {
             if id == 9 {
                 WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32
@@ -471,7 +695,7 @@ unsafe fn add_controls(w: HWND) {
             if edit { WS_EX_CLIENTEDGE } else { 0 },
             wide(if edit { "EDIT" } else { "BUTTON" }).as_ptr(),
             wide(t).as_ptr(),
-            WS_TABSTOP | WS_CHILD | style | if id <= 5 { WS_VISIBLE } else { 0 },
+            WS_TABSTOP | WS_CHILD | style | if id <= 5 || id == 20 { WS_VISIBLE } else { 0 },
             scale(x),
             scale(y),
             scale(width),
@@ -497,14 +721,15 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
         1 if t == "结束并启动" => (0xffdc9b, 0x663900),
         1 if t == "停止网关" => (0xffe6e2, 0x992e26),
         1 => (0x7ce7c5, NAVY),
-        2 => (0x304b6b, WHITE),
+        2 | 20 => (0x304b6b, WHITE),
+        22 => (0xffe6e2, 0x992e26),
         7 => (BLUE, WHITE),
         _ => (0xeaf2ff, BLUE),
     };
     c.block(
         d.rcItem,
         match id {
-            1 | 2 => NAVY,
+            1 | 2 | 20 => NAVY,
             3..=5 => WHITE,
             _ => BG,
         },
@@ -629,7 +854,7 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             STATE.with(|s| s.borrow_mut().as_mut().unwrap().tick(w));
             0
         }
-        WM_COMMAND if wp >> 16 == 0 && wp <= 7 && lp != 0 => {
+        WM_COMMAND if wp >> 16 == 0 && (wp <= 7 || (20..=24).contains(&wp)) && lp != 0 => {
             STATE.with(|s| {
                 let mut a = s.borrow_mut();
                 let a = a.as_mut().unwrap();
@@ -674,7 +899,8 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 pub fn run() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
-        DPI = GetDpiForSystem() as i32;
+        DPI = (GetDpiForSystem() as i32)
+            .min(((GetSystemMetrics(SM_CYSCREEN) - 100) * 96 / H).max(72));
         let title = wide("OpenAI 本地网关  ·  控制面板");
         let data = match config::config() {
             Ok(data) => data,
@@ -704,6 +930,8 @@ pub fn run() {
                 data,
                 status: Status::Offline,
                 editing: false,
+                logs: false,
+                page: 0,
                 feedback: String::new(),
                 until: Instant::now(),
                 legacy: false,
